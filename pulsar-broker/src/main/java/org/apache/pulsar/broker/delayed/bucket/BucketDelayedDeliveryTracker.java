@@ -91,7 +91,15 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
      * re-triggers, spreading catch-up bursts (e.g. after a restart) instead of issuing every
      * read at once.
      */
-    private static final int MAX_ARMED_SEGMENT_LOADS_PER_ROUND = 256;
+    private static final int DEFAULT_MAX_ARMED_SEGMENT_LOADS_PER_ROUND = 256;
+
+    @VisibleForTesting
+    private int maxArmedSegmentLoadsPerRound = DEFAULT_MAX_ARMED_SEGMENT_LOADS_PER_ROUND;
+
+    @VisibleForTesting
+    void setMaxArmedSegmentLoadsPerRoundForTesting(int maxArmedSegmentLoadsPerRound) {
+        this.maxArmedSegmentLoadsPerRound = maxArmedSegmentLoadsPerRound;
+    }
 
     private final long minIndexCountPerBucket;
 
@@ -893,7 +901,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                 // Not due yet, or the merged bucket owns the segment chain until the merge settles.
                 continue;
             }
-            if (armedLoads >= MAX_ARMED_SEGMENT_LOADS_PER_ROUND && bucket.getSnapshotSegments().isEmpty()) {
+            if (armedLoads >= maxArmedSegmentLoadsPerRound && bucket.getSnapshotSegments().isEmpty()) {
                 // Round limit reached: the remaining due loads are armed by the rounds the
                 // settling batch re-triggers; their earliest timestamps act as delivery barriers.
                 continue;

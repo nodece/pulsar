@@ -45,6 +45,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -59,6 +60,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -2493,6 +2495,200 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
                 assertEquals(2, ts.tracker.getImmutableBuckets().asMapOfRanges().size(),
                         "Drained bucket A should be deleted");
             });
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testSegmentLoadFailureIsRetriedAndDeliveryResumes() throws Exception {
+        // One segment read fails; the next dispatch round arms the same segment again, and once
+        // the read succeeds every message is delivered.
+        AtomicBoolean failNextSegmentRead = new AtomicBoolean();
+        AtomicInteger segmentReadCalls = new AtomicInteger();
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage() {
+            @Override
+            public CompletableFuture<List<SnapshotSegment>> getBucketSnapshotSegment(long bucketId,
+                                                                                     long firstSegmentEntryId,
+                                                                                     long lastSegmentEntryId) {
+                segmentReadCalls.incrementAndGet();
+                if (failNextSegmentRead.compareAndSet(true, false)) {
+                    return CompletableFuture.failedFuture(new RuntimeException("segment read failure"));
+                }
+                return super.getBucketSnapshotSegment(bucketId, firstSegmentEntryId, lastSegmentEntryId);
+            }
+        };
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage);
+        try {
+            for (int i = 1; i <= 6; i++) {
+                ts.tracker.addMessage(i, i, 10L * i);
+            }
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), 1));
+
+            ts.clockTime.set(1000);
+            failNextSegmentRead.set(true);
+            NavigableSet<Position> delivered = new TreeSet<>();
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                delivered.addAll(ts.tracker.getScheduledMessages(10));
+                assertEquals(delivered.size(), 6);
+            });
+            for (int i = 1; i <= 6; i++) {
+                assertEquals(delivered.pollFirst(), PositionFactory.create(i, i));
+            }
+            assertEquals(ts.tracker.getNumberOfDelayedMessages(), 0);
+            assertThat(segmentReadCalls.get())
+                    .as("the failed read was retried by a later dispatch round").isGreaterThanOrEqualTo(2);
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testPendingSegmentLoadOnlyBlocksLaterTimestamps() throws Exception {
+        // An in-flight segment load holds back positions at or after its earliest timestamp,
+        // while earlier timestamps that are already resident keep being delivered.
+        CompletableFuture<Void> gateFirstRead = new CompletableFuture<>();
+        AtomicInteger reads = new AtomicInteger();
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage() {
+            @Override
+            public CompletableFuture<List<SnapshotSegment>> getBucketSnapshotSegment(long bucketId,
+                                                                                     long firstSegmentEntryId,
+                                                                                     long lastSegmentEntryId) {
+                if (reads.getAndIncrement() == 0) {
+                    return gateFirstRead.thenCompose(__ ->
+                            super.getBucketSnapshotSegment(bucketId, firstSegmentEntryId, lastSegmentEntryId));
+                }
+                return super.getBucketSnapshotSegment(bucketId, firstSegmentEntryId, lastSegmentEntryId);
+            }
+        };
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage);
+        try {
+            for (int i = 1; i <= 5; i++) {
+                ts.tracker.addMessage(i, i, 50L);
+            }
+            ts.tracker.addMessage(6, 6, 40L);
+            ts.tracker.addMessage(6, 7, 60L);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), 1));
+
+            ts.clockTime.set(1000);
+            // The sealed bucket's only segment (earliest timestamp 50) is gated: the resident
+            // (6,6) at 40 is delivered, the resident (6,7) at 60 waits for the segment.
+            NavigableSet<Position> firstRound = ts.tracker.getScheduledMessages(10);
+            assertEquals(firstRound, new TreeSet<>(Set.of(PositionFactory.create(6, 6))));
+
+            gateFirstRead.complete(null);
+            NavigableSet<Position> delivered = new TreeSet<>(firstRound);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                delivered.addAll(ts.tracker.getScheduledMessages(10));
+                assertEquals(delivered.size(), 7);
+            });
+            for (int i = 1; i <= 6; i++) {
+                assertEquals(delivered.pollFirst(), PositionFactory.create(i, i));
+            }
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testArmedSegmentLoadsAreLimitedAndRotatedPerRound() throws Exception {
+        // Each dispatch round arms at most maxArmedSegmentLoadsPerRound storage reads, and the
+        // scan start rotates: with three two-segment buckets and a limit of one, the first three
+        // armed reads span the three buckets instead of draining the first bucket's segments.
+        CompletableFuture<Void> gateReads = new CompletableFuture<>();
+        List<Long> readBuckets = Collections.synchronizedList(new ArrayList<>());
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage() {
+            @Override
+            public CompletableFuture<List<SnapshotSegment>> getBucketSnapshotSegment(long bucketId,
+                                                                                     long firstSegmentEntryId,
+                                                                                     long lastSegmentEntryId) {
+                readBuckets.add(bucketId);
+                return gateReads.thenCompose(__ ->
+                        super.getBucketSnapshotSegment(bucketId, firstSegmentEntryId, lastSegmentEntryId));
+            }
+        };
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage);
+        ts.tracker.setMaxArmedSegmentLoadsPerRoundForTesting(1);
+        try {
+            // Three sealed buckets of two segments each (timestamps 10 and 20 per bucket).
+            int ledger = 1;
+            for (int bucket = 0; bucket < 3; bucket++) {
+                for (int i = 0; i < 5; i++, ledger++) {
+                    ts.tracker.addMessage(ledger, ledger, i < 3 ? 10L : 20L);
+                }
+            }
+            ts.tracker.addMessage(ledger, ledger, 30L);
+            Awaitility.await().untilAsserted(() -> {
+                assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), 3);
+                assertTrue(ts.tracker.getImmutableBuckets().asMapOfRanges().values().stream()
+                        .allMatch(b -> b.getSnapshotCreateFuture().orElseThrow().isDone()));
+            });
+
+            ts.clockTime.set(1000);
+            ts.tracker.getScheduledMessages(10);
+            assertEquals(readBuckets.size(), 1, "the round limit allows a single armed read");
+
+            gateReads.complete(null);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                ts.tracker.getScheduledMessages(10);
+                assertThat(readBuckets.size()).isGreaterThanOrEqualTo(3);
+            });
+            assertThat(new HashSet<>(readBuckets.subList(0, 3)).size())
+                    .as("the first three armed reads span the three buckets").isEqualTo(3);
+
+            NavigableSet<Position> delivered = new TreeSet<>();
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                delivered.addAll(ts.tracker.getScheduledMessages(10));
+                assertEquals(delivered.size(), 16);
+            });
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testEqualDeliverAtWaitsForTheSegmentBarrier() throws Exception {
+        // A position whose deliverAt equals the earliest timestamp of an unloaded segment waits
+        // for that segment's load, so equal timestamps keep their position order instead of the
+        // resident position overtaking the segment.
+        CompletableFuture<Void> gateFirstRead = new CompletableFuture<>();
+        AtomicInteger reads = new AtomicInteger();
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage() {
+            @Override
+            public CompletableFuture<List<SnapshotSegment>> getBucketSnapshotSegment(long bucketId,
+                                                                                     long firstSegmentEntryId,
+                                                                                     long lastSegmentEntryId) {
+                if (reads.getAndIncrement() == 0) {
+                    return gateFirstRead.thenCompose(__ ->
+                            super.getBucketSnapshotSegment(bucketId, firstSegmentEntryId, lastSegmentEntryId));
+                }
+                return super.getBucketSnapshotSegment(bucketId, firstSegmentEntryId, lastSegmentEntryId);
+            }
+        };
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage);
+        try {
+            for (int i = 1; i <= 5; i++) {
+                ts.tracker.addMessage(i, i, 100L);
+            }
+            ts.tracker.addMessage(6, 6, 100L);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), 1));
+
+            ts.clockTime.set(1000);
+            assertEquals(ts.tracker.getScheduledMessages(10).size(), 0,
+                    "the equal deliverAt waits for the gated segment");
+
+            gateFirstRead.complete(null);
+            NavigableSet<Position> delivered = new TreeSet<>();
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                delivered.addAll(ts.tracker.getScheduledMessages(10));
+                assertEquals(delivered.size(), 6);
+            });
+            for (int i = 1; i <= 6; i++) {
+                assertEquals(delivered.pollFirst(), PositionFactory.create(i, i));
+            }
         } finally {
             ts.close();
         }
