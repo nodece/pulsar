@@ -2504,20 +2504,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     public void testSegmentLoadFailureIsRetriedAndDeliveryResumes() throws Exception {
         // One segment read fails; the next dispatch round arms the same segment again, and once
         // the read succeeds every message is delivered.
-        AtomicBoolean failNextSegmentRead = new AtomicBoolean();
-        AtomicInteger segmentReadCalls = new AtomicInteger();
-        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage() {
-            @Override
-            public CompletableFuture<List<SnapshotSegment>> getBucketSnapshotSegment(long bucketId,
-                                                                                     long firstSegmentEntryId,
-                                                                                     long lastSegmentEntryId) {
-                segmentReadCalls.incrementAndGet();
-                if (failNextSegmentRead.compareAndSet(true, false)) {
-                    return CompletableFuture.failedFuture(new RuntimeException("segment read failure"));
-                }
-                return super.getBucketSnapshotSegment(bucketId, firstSegmentEntryId, lastSegmentEntryId);
-            }
-        };
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
         TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage);
         try {
             for (int i = 1; i <= 6; i++) {
@@ -2527,7 +2514,9 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
                     assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), 1));
 
             ts.clockTime.set(1000);
-            failNextSegmentRead.set(true);
+            // The sealed bucket's next segment read fails once; without the retry by a later
+            // dispatch round its five messages would never be delivered.
+            storage.injectGetSegmentException(new RuntimeException("segment read failure"));
             NavigableSet<Position> delivered = new TreeSet<>();
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
                 delivered.addAll(ts.tracker.getScheduledMessages(10));
@@ -2537,8 +2526,48 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
                 assertEquals(delivered.pollFirst(), PositionFactory.create(i, i));
             }
             assertEquals(ts.tracker.getNumberOfDelayedMessages(), 0);
-            assertThat(segmentReadCalls.get())
-                    .as("the failed read was retried by a later dispatch round").isGreaterThanOrEqualTo(2);
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testPermanentlyFailedSegmentHoldsBackOnlyLaterTimestamps() throws Exception {
+        // A segment whose read keeps failing is retried by every later dispatch round, and holds
+        // back positions at or after its earliest timestamp — its own messages and the later
+        // resident one — while earlier resident timestamps keep being delivered.
+        AtomicInteger segmentReadCalls = new AtomicInteger();
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage() {
+            @Override
+            public CompletableFuture<List<SnapshotSegment>> getBucketSnapshotSegment(long bucketId,
+                                                                                     long firstSegmentEntryId,
+                                                                                     long lastSegmentEntryId) {
+                segmentReadCalls.incrementAndGet();
+                return CompletableFuture.failedFuture(new RuntimeException("segment read failure"));
+            }
+        };
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage);
+        try {
+            for (int i = 1; i <= 5; i++) {
+                ts.tracker.addMessage(i, i, 50L);
+            }
+            ts.tracker.addMessage(6, 6, 40L);
+            ts.tracker.addMessage(6, 7, 60L);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), 1));
+
+            ts.clockTime.set(1000);
+            NavigableSet<Position> delivered = new TreeSet<>();
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                delivered.addAll(ts.tracker.getScheduledMessages(10));
+                // The failing segment keeps being retried ...
+                assertThat(segmentReadCalls.get())
+                        .as("the failed segment is retried by later rounds").isGreaterThanOrEqualTo(3);
+            });
+            // ... but delivers only the resident position before its earliest timestamp.
+            assertEquals(delivered, new TreeSet<>(Set.of(PositionFactory.create(6, 6))));
+            assertEquals(ts.tracker.getNumberOfDelayedMessages(), 6,
+                    "the failing segment's messages and the later resident one stay tracked");
         } finally {
             ts.close();
         }
