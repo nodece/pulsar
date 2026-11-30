@@ -148,10 +148,10 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     // deletes for the same bucket across dispatch rounds. Entries remove themselves on completion.
     private final Set<ImmutableBucket> pendingDrainedDeletes = ConcurrentHashMap.newKeySet();
 
-    // Buckets whose segments are all loaded. The loadDueSegments fast path skips the per-bucket
-    // scan when the global minimum unloaded timestamp is in the future; it must still examine
-    // these buckets for drained cleanup. Mutated under the tracker lock.
-    private final Set<ImmutableBucket> fullyLoadedBuckets = new HashSet<>();
+    // Drained buckets whose snapshot delete failed and must be retried by a later dispatch round
+    // (the round picks them up after the delivery loop). Empty while the deletes succeed, so the
+    // loadDueSegments fast path is not affected. Mutated under the tracker lock.
+    private final Set<ImmutableBucket> drainedDeleteRetries = new HashSet<>();
 
     // Rotation base for the loadDueSegments scan: with a large due batch each round arms at most
     // MAX_ARMED_SEGMENT_LOADS_PER_ROUND loads, and always scanning from the same bucket would let
@@ -372,7 +372,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         // their bitmaps, and retain every snapshot (including overlaps) for clear() to delete and retry.
         uncleanedBuckets.addAll(recoveryBuckets);
         immutableBuckets.clear();
-        fullyLoadedBuckets.clear();
+        drainedDeleteRetries.clear();
         bucketsCount.set(0);
         totalSnapshotLengthBytes.set(0);
         return 0L;
@@ -493,7 +493,12 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                             return INVALID_BUCKET_ID;
                         }
                         immutableBucket.getSnapshotSegments().ifPresent(snapshotSegments -> {
-                            for (SnapshotSegment snapshotSegment : snapshotSegments) {
+                            // The segments up to currentSegmentEntryId were already served into the
+                            // shared queue and may already be delivered: re-queueing them again
+                            // would leave duplicates that no later round cleans up once the index
+                            // is empty. Re-queue only the segments that were not served yet.
+                            for (SnapshotSegment snapshotSegment : snapshotSegments.subList(
+                                    immutableBucket.getCurrentSegmentEntryId(), snapshotSegments.size())) {
                                 for (DelayedIndex delayedIndex : snapshotSegment.getIndexesList()) {
                                     sharedBucketPriorityQueue.add(delayedIndex.getTimestamp(),
                                             delayedIndex.getLedgerId(), delayedIndex.getEntryId());
@@ -823,6 +828,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
         NavigableSet<Position> positions = new TreeSet<>();
         int n = maxMessages;
+        Set<Long> poppedLedgerIds = new HashSet<>();
 
         while (n > 0 && !sharedBucketPriorityQueue.isEmpty()) {
             long timestamp = sharedBucketPriorityQueue.peekN1();
@@ -836,6 +842,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
             boolean orphaned = firstLiveLedgerId != null && ledgerId < firstLiveLedgerId;
 
             sharedBucketPriorityQueue.pop();
+            poppedLedgerIds.add(ledgerId);
 
             if (orphaned) {
                 removeIndexBit(ledgerId, entryId);
@@ -851,35 +858,54 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
             }
         }
 
+        maybeDeleteDrainedBuckets(poppedLedgerIds);
+
         updateTimer();
 
         return positions;
     }
 
     /**
-     * Loads the next segment of every bucket whose earliest unloaded timestamp is due, at most
-     * {@link #MAX_ARMED_SEGMENT_LOADS_PER_ROUND} storage reads per round. The scan starts at a
+     * Deletes the snapshots of buckets that this round's deliveries (or orphan skips) may have
+     * drained, plus the deletes a previous round failed. A bucket whose last tracked position was
+     * popped has no later round that would detect it — the timer stops once nothing is due — so
+     * the check runs after the delivery loop rather than in the load scan.
+     */
+    private void maybeDeleteDrainedBuckets(Set<Long> poppedLedgerIds) {
+        Set<ImmutableBucket> candidates = new HashSet<>(drainedDeleteRetries);
+        for (Long ledgerId : poppedLedgerIds) {
+            ImmutableBucket bucket = immutableBuckets.get(ledgerId);
+            // Only a fully loaded bucket can be drained: an unloaded segment may still hold
+            // tracked positions.
+            if (bucket != null && bucket.getNextUnloadedSegmentTimestamp() < 0) {
+                candidates.add(bucket);
+            }
+        }
+        candidates.removeAll(pendingDrainedDeletes);
+        for (ImmutableBucket bucket : candidates) {
+            maybeDeleteDrainedBucket(bucket);
+        }
+    }
+
+    /**
+     * Loads segments of every bucket whose earliest unloaded timestamp is due, at most
+     * {@link #maxArmedSegmentLoadsPerRound} storage reads per round. The scan starts at a
      * rotating offset so a large due batch does not let the leading buckets starve the tail.
      * Delivery is gated by the timestamp barrier in {@link #getScheduledMessages}, not by this
      * method: a segment whose load is in flight (or unarmed because of the round limit) only
      * holds back positions at or after its earliest timestamp. Segments of a bucket whose
      * snapshot creation has not completed yet are served from the resident in-memory segment
      * list synchronously — there is no durable copy to read yet, and delivery must not wait for
-     * the persistence to finish.
-     *
-     * <p>Buckets whose segments are all loaded are checked for being drained; a drained bucket's
-     * snapshot is deleted here (replacing the former "terminal segment load" cleanup, which no
-     * longer exists with lazy loading).
+     * the persistence to finish. All of a bucket's due resident segments are served in this
+     * round: serving one per round could strand the rest when a single deliverAt spans several
+     * segments and the round delivers nothing and arms no load.
      */
     private void loadDueSegments(long cutoffTime) {
         // Fast path: the cached minimum says the earliest unloaded segment is not due yet, so no
-        // bucket can need a load and the per-bucket scan is skipped. A negative minimum means
-        // every segment of every bucket is loaded — the scan must still run, because it is also
-        // where drained buckets are detected and deleted. The scan also runs while any bucket is
-        // fully loaded: a drained bucket must be deleted even when every other bucket's next
-        // unloaded segment still lies in the future.
+        // bucket can need a load and the per-bucket scan is skipped. Drained buckets are
+        // detected after the delivery loop, not here.
         long minUnloaded = minUnloadedSegmentTimestamp();
-        if (minUnloaded >= 0 && minUnloaded > cutoffTime && fullyLoadedBuckets.isEmpty()) {
+        if (minUnloaded >= 0 && minUnloaded > cutoffTime) {
             return;
         }
         List<ImmutableBucket> buckets = new ArrayList<>(immutableBuckets.asMapOfRanges().values());
@@ -893,10 +919,6 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         for (int i = 0; i < buckets.size(); i++) {
             ImmutableBucket bucket = buckets.get((offset + i) % buckets.size());
             long nextUnloadedSegmentTimestamp = bucket.getNextUnloadedSegmentTimestamp();
-            if (nextUnloadedSegmentTimestamp < 0) {
-                maybeDeleteDrainedBucket(bucket);
-                continue;
-            }
             if (nextUnloadedSegmentTimestamp > cutoffTime || bucket.merging) {
                 // Not due yet, or the merged bucket owns the segment chain until the merge settles.
                 continue;
@@ -906,8 +928,17 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                 // settling batch re-triggers; their earliest timestamps act as delivery barriers.
                 continue;
             }
-            if (loadNextSegment(bucket) && bucket.getSnapshotSegments().isEmpty()) {
-                armedLoads++;
+            // Serve every due resident segment: they are already in memory, so there is no load
+            // to wait for and no round gap. A storage read ends the bucket's turn this round.
+            while (bucket.getNextUnloadedSegmentTimestamp() >= 0
+                    && bucket.getNextUnloadedSegmentTimestamp() <= cutoffTime && !bucket.merging) {
+                if (loadNextSegment(bucket)) {
+                    armedLoads++;
+                    break;
+                }
+                if (!bucket.getSnapshotSegments().isPresent()) {
+                    break;
+                }
             }
         }
         loadScanOffset = (offset + armedLoads) % buckets.size();
@@ -948,9 +979,6 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         SnapshotSegment segment = residentSegments.get(nextSegmentId - 1);
         bucket.setCurrentSegmentEntryId(nextSegmentId);
         invalidateMinUnloadedSegmentTimestamp();
-        if (bucket.getCurrentSegmentEntryId() >= bucket.getLastSegmentEntryId()) {
-            fullyLoadedBuckets.add(bucket);
-        }
         for (DelayedIndex delayedIndex : segment.getIndexesList()) {
             sharedBucketPriorityQueue.add(delayedIndex.getTimestamp(), delayedIndex.getLedgerId(),
                     delayedIndex.getEntryId());
@@ -974,9 +1002,6 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                         for (DelayedIndex index : indexList) {
                             sharedBucketPriorityQueue.add(index.getTimestamp(), index.getLedgerId(),
                                     index.getEntryId());
-                        }
-                        if (bucket.getCurrentSegmentEntryId() >= bucket.getLastSegmentEntryId()) {
-                            fullyLoadedBuckets.add(bucket);
                         }
                         invalidateMinUnloadedSegmentTimestamp();
                     }
@@ -1016,8 +1041,9 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     /**
      * Deletes the snapshot of a bucket whose segments are all loaded once no tracked position of
      * the bucket remains: every message it indexed has been delivered (or orphan-skipped), so the
-     * snapshot is obsolete. A failed delete leaves the bucket in {@code immutableBuckets}, so the
-     * next dispatch round re-detects the drained bucket and retries.
+     * snapshot is obsolete. The delete runs through {@link #trackDelete}, so {@link #clear()}
+     * waits for it instead of issuing a second one for the same bucket. A failed delete is
+     * retried by the next dispatch round.
      */
     private void maybeDeleteDrainedBucket(ImmutableBucket bucket) {
         if (pendingDrainedDeletes.contains(bucket)) {
@@ -1033,8 +1059,21 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         }
         ManagedLedger managedLedger = context.getCursor().getManagedLedger();
         String ledgerName = managedLedger != null ? managedLedger.getName() : null;
-        deleteBucketSnapshot(ledgerName, Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId()), bucket)
-                .whenComplete((__, ex) -> pendingDrainedDeletes.remove(bucket));
+        trackDelete(bucket, deleteBucketSnapshot(ledgerName,
+                Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId()), bucket))
+                .whenComplete((__, ex) -> {
+                    synchronized (BucketDelayedDeliveryTracker.this) {
+                        drainedDeleteRetries.remove(bucket);
+                        pendingDrainedDeletes.remove(bucket);
+                        if (ex != null && immutableBuckets.asMapOfRanges()
+                                .get(Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId())) == bucket) {
+                            // The bucket is still there: the next dispatch round must retry the
+                            // delete, and nothing else may schedule that round anymore.
+                            drainedDeleteRetries.add(bucket);
+                            rescheduleTimer(0);
+                        }
+                    }
+                });
     }
 
     private synchronized boolean checkPendingLoadDone() {
@@ -1258,7 +1297,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         if (bucket != null) {
             // Remove even if snapshot length is 0 (for newly created buckets)
             immutableBuckets.asMapOfRanges().remove(range);
-            fullyLoadedBuckets.remove(bucket);
+            drainedDeleteRetries.remove(bucket);
             bucketsCount.set(immutableBuckets.asMapOfRanges().size());
             totalSnapshotLengthBytes.addAndGet(-bucket.getSnapshotLength());
             invalidateMinUnloadedSegmentTimestamp();
