@@ -441,6 +441,15 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(category = CATEGORY_SERVER, doc = "Whether to enable the delayed delivery for messages.")
     private boolean delayedDeliveryEnabled = true;
+    // Enable routing delayed messages into a dedicated per-bucket managed-ledger storage at write
+    // time (experimental). Due entries are rewritten to the topic's tail, so consumers read
+    // sequentially with no holes.
+    @FieldContext(
+            category = "delayedDelivery",
+            doc = "Route delayed messages into the delay storage at write time (experimental)"
+    )
+    private boolean delayedDeliveryWriteRoutingEnabled = false;
+
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
             Class name of the factory that implements the delayed deliver tracker.
