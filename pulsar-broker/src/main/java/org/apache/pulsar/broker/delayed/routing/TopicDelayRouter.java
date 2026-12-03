@@ -53,6 +53,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.collections.LongBitmap;
 import org.apache.pulsar.common.util.collections.LongBitmaps;
 
@@ -116,6 +117,9 @@ public final class TopicDelayRouter implements AutoCloseable {
     private final long tickTimeMillis;
     private final ScheduledExecutorService executor;
 
+    /** Precomputed bucket-name prefix (scheme-free persistence encoding — a valid ML name). */
+    private final String bucketNamePrefix;
+
     /** Seals the active bucket after this many entries. */
     private int bucketMaxEntries = DEFAULT_BUCKET_MAX_ENTRIES;
 
@@ -174,7 +178,16 @@ public final class TopicDelayRouter implements AutoCloseable {
                 .setAckQuorumSize(ackQuorum);
         this.tickTimeMillis = Math.max(100, config.getDelayedDeliveryTickTimeMillis());
         this.executor = pulsar.getExecutor();
-        recover();
+        // The raw topic name carries a "persistent://" scheme whose "//" would create an empty
+        // (illegal) path segment in the metadata store — use the scheme-free encoding instead.
+        this.bucketNamePrefix = BUCKET_NAME_PREFIX
+                + TopicName.get(topic.getName()).getPersistenceNamingEncoding() + "/";
+        String state = businessLedger.getProperties().get(REGISTRY_PROPERTY);
+        if (state == null) {
+            recoveryReady.complete(null); // fresh topic, nothing routed yet
+        } else {
+            attemptRecovery(state);
+        }
     }
 
     // --------------------------------------------------------------------------------------------
@@ -182,24 +195,42 @@ public final class TopicDelayRouter implements AutoCloseable {
     // --------------------------------------------------------------------------------------------
 
     /**
-     * Rebuilds from the registry: reopens every bucket, applies the checkpointed drained-through
-     * bucket keys and rebuilds the in-memory index by scanning the bucket managed ledgers. The
-     * scan skips whole 512ms buckets already covered by a bucket's watermark, so the crash
-     * duplicate window is one index bucket wide.
+     * Appends are gated on this future until recovery finishes (or the topic is fresh): otherwise
+     * a racing first publish could allocate a bucket sequence that collides with a recovered one
+     * and leave two bucket objects sharing one managed ledger.
      */
-    private void recover() {
-        String state = businessLedger.getProperties().get(REGISTRY_PROPERTY);
-        if (state == null) {
-            return; // fresh topic, nothing routed yet
-        }
+    private final CompletableFuture<Void> recoveryReady = new CompletableFuture<>();
+
+    /**
+     * Rebuilds from the registry: reopens every bucket, restores its sealed state, applies the
+     * checkpointed drained-through bucket keys and rebuilds the in-memory index by scanning the
+     * bucket managed ledgers. The scan skips whole 512ms buckets already covered by a bucket's
+     * watermark, so the crash duplicate window is one index bucket wide. A failed attempt is
+     * retried in the background — the delay storage must not stall on one transient read error.
+     */
+    private void attemptRecovery(String state) {
+        doRecover(state).whenComplete((__, ex) -> {
+            if (ex == null) {
+                recoveryReady.complete(null);
+            } else {
+                log.warn().attr("topic", topic.getName()).exceptionMessage(ex)
+                        .log("Failed to recover the delay-routing buckets; retrying in 5s");
+                executor.schedule(() -> attemptRecovery(state), 5, TimeUnit.SECONDS);
+            }
+        });
+    }
+
+    private CompletableFuture<Void> doRecover(String state) {
         Registry registry = Registry.parse(state);
-        loadCheckpoints(registry.checkpointLedgerId).thenCompose(watermarks -> {
+        return loadCheckpoints(registry.checkpointLedgerId).thenCompose(watermarks -> {
             List<CompletableFuture<Void>> opens = new ArrayList<>();
             for (long seq : registry.allBuckets()) {
                 long drainedThrough = watermarks.getOrDefault(seq, 0L);
+                boolean sealed = registry.sealed.contains(seq);
                 opens.add(openBucket(seq).thenCompose(bucket -> {
                     buckets.put(seq, bucket);
                     bucket.drainedThroughBucketTs = drainedThrough;
+                    bucket.sealed = sealed;
                     recoveredBuckets.increment();
                     return scanBucket(bucket, drainedThrough);
                 }));
@@ -208,17 +239,16 @@ public final class TopicDelayRouter implements AutoCloseable {
         }).thenRun(() -> {
             activeSeq = registry.activeSeq;
             nextBucketSeq.set(registry.allBuckets().stream().max(Long::compareTo).orElse(0L));
+            checkpointLedgerId = registry.checkpointLedgerId;
             long floor = Long.MAX_VALUE;
             for (DelayBucket bucket : buckets.values()) {
                 floor = Math.min(floor, bucket.firstBucketTs());
             }
             nextDeliverAt.set(floor);
             updateTimer();
-        }).whenComplete((__, ex) -> {
-            if (ex != null) {
-                log.warn().attr("topic", topic.getName()).exceptionMessage(ex)
-                        .log("Failed to recover the delay-routing buckets; retried on the next load");
-            }
+            // One immediate round: delivers anything already due without waiting a tick and
+            // reclaims recovered buckets whose index came up empty (watermark-covered).
+            runDrain();
         });
     }
 
@@ -228,8 +258,14 @@ public final class TopicDelayRouter implements AutoCloseable {
         if (ledgerId < 0) {
             return CompletableFuture.completedFuture(watermarks);
         }
-        return openCheckpointRead(ledgerId).thenCompose(readHandle -> readHandle.readAsync(0, readHandle.getLastAddConfirmed()))
-                .thenAccept(entries -> {
+        return openCheckpointRead(ledgerId).thenCompose(readHandle -> {
+            long lastAddConfirmed = readHandle.getLastAddConfirmed();
+            if (lastAddConfirmed < 0) {
+                // The ledger was created but never appended to (e.g. the triggering record's
+                // flush failed): nothing to load.
+                return CompletableFuture.completedFuture(null);
+            }
+            return readHandle.readAsync(0, lastAddConfirmed).thenAccept(entries -> {
                     for (LedgerEntry e : entries) {
                         ByteBuf buf = e.getEntryBuffer();
                         try {
@@ -238,7 +274,8 @@ public final class TopicDelayRouter implements AutoCloseable {
                             e.close();
                         }
                     }
-                }).thenApply(__ -> watermarks);
+                });
+        }).thenApply(__ -> watermarks);
     }
 
     /**
@@ -369,7 +406,11 @@ public final class TopicDelayRouter implements AutoCloseable {
     public CompletableFuture<long[]> append(long deliverAt, ByteBuf headersAndPayload) {
         nextDeliverAt.accumulateAndGet(deliverAt, Math::min);
         updateTimer();
-        return activeBucket().thenCompose(bucket -> {
+        return recoveryReady.thenCompose(__ -> activeBucket()).thenCompose(bucket -> {
+            // The in-flight count keeps reclaim from deleting the bucket between this append's
+            // durable write and its index insertion — otherwise the entry would be lost with
+            // the deleted bucket.
+            bucket.beginAppend();
             ByteBuf framed = Unpooled.buffer(8 + headersAndPayload.readableBytes());
             framed.writeLong(deliverAt);
             framed.writeBytes(headersAndPayload, headersAndPayload.readerIndex(),
@@ -378,11 +419,17 @@ public final class TopicDelayRouter implements AutoCloseable {
                     .whenComplete((__, ex) -> framed.release())
                     .thenApply(position -> {
                         bucket.addIndex(deliverAt, position.getLedgerId(), position.getEntryId());
-                        appendVersion.incrementAndGet();
-                        routedEntries.increment();
-                        maybeSeal(bucket);
-                        return new long[]{position.getLedgerId(), position.getEntryId()};
-                    });
+                        return position;
+                    })
+                    .whenComplete((position, ex) -> {
+                        bucket.endAppend();
+                        if (ex == null) {
+                            appendVersion.incrementAndGet();
+                            routedEntries.increment();
+                            maybeSeal(bucket);
+                        }
+                    })
+                    .thenApply(position -> new long[]{position.getLedgerId(), position.getEntryId()});
         });
     }
 
@@ -488,6 +535,9 @@ public final class TopicDelayRouter implements AutoCloseable {
                 .forEach(bucket -> {
                     long first = bucket.firstBucketTs();
                     if (first > cutoff) {
+                        // A recovered bucket whose index came up empty (everything already
+                        // covered by its checkpoint watermark) is only ever seen on this path.
+                        maybeReclaim(bucket);
                         floor.accumulateAndGet(first, Math::min);
                         return;
                     }
@@ -547,7 +597,7 @@ public final class TopicDelayRouter implements AutoCloseable {
         for (Popped pop : popped) {
             writes.add(readEntry(bucket.ledger,
                             PositionFactory.create(pop.ledgerId, pop.entryId))
-                    .thenCompose(TopicDelayRouter::stripHeader)
+                    .thenCompose(this::stripHeader)
                     .thenCompose(this::rewriteToBusinessLedger));
         }
         return CompletableFuture.allOf(writes.toArray(new CompletableFuture[0]))
@@ -598,6 +648,9 @@ public final class TopicDelayRouter implements AutoCloseable {
 
     /** Rewrites the drained body directly to the business ledger (no routing, no dedup). */
     private CompletableFuture<Void> rewriteToBusinessLedger(ByteBuf body) {
+        if (body == null) { // corrupt entry skipped by stripHeader
+            return CompletableFuture.completedFuture(null);
+        }
         CompletableFuture<Void> future = new CompletableFuture<>();
         businessLedger.asyncAddEntry(body.duplicate(), new AsyncCallbacks.AddEntryCallback() {
             @Override
@@ -615,8 +668,7 @@ public final class TopicDelayRouter implements AutoCloseable {
 
     /** Deletes a fully drained, sealed bucket: registry (durable) first, then the managed ledger. */
     private void maybeReclaim(DelayBucket bucket) {
-        if (!bucket.sealed || bucket.firstBucketTs() != Long.MAX_VALUE
-                || bucket.drainedThroughBucketTs < roundUp(bucket.maxDeliverAt)) {
+        if (!bucket.readyToReclaim()) {
             return;
         }
         buckets.remove(bucket.seq);
@@ -691,6 +743,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             return;
         }
         checkpointCreating = true;
+        long supersededLedgerId = checkpointLedgerId;
         bookKeeper.newCreateLedgerOp()
                 .withEnsembleSize(ensembleSize).withWriteQuorumSize(writeQuorum)
                 .withAckQuorumSize(ackQuorum)
@@ -700,7 +753,21 @@ public final class TopicDelayRouter implements AutoCloseable {
                     checkpointHandle = writeHandle;
                     checkpointLedgerId = writeHandle.getId();
                     return updateRegistry(reg -> reg.withCheckpointLedger(checkpointLedgerId))
-                            .thenApply(__ -> writeHandle);
+                            .thenApply(__ -> {
+                                // A restart creates a fresh checkpoint ledger (a recovery open
+                                // fences the old one); the superseded ledger is now garbage.
+                                if (supersededLedgerId >= 0 && supersededLedgerId != checkpointLedgerId) {
+                                    bookKeeper.newDeleteLedgerOp().withLedgerId(supersededLedgerId)
+                                            .execute().whenComplete((___, ex) -> {
+                                                if (ex != null) {
+                                                    log.warn().attr("ledgerId", supersededLedgerId)
+                                                            .log("Failed to delete the superseded"
+                                                                    + " checkpoint ledger; it leaks");
+                                                }
+                                            });
+                                }
+                                return writeHandle;
+                            });
                 })
                 .whenComplete((writeHandle, ex) -> {
                     checkpointCreating = false;
@@ -759,9 +826,20 @@ public final class TopicDelayRouter implements AutoCloseable {
         return future;
     }
 
-    /** Drops the 8-byte deliverAt frame header, returning the original headers+payload. */
-    private static CompletableFuture<ByteBuf> stripHeader(Entry entry) {
+    /**
+     * Drops the 8-byte deliverAt frame header, returning the original headers+payload. A
+     * corrupt entry shorter than the header cannot carry a message: it is skipped (a
+     * retry loop could never fix it) and counted as failed.
+     */
+    private CompletableFuture<ByteBuf> stripHeader(Entry entry) {
         ByteBuf buf = entry.getDataBuffer();
+        if (buf.readableBytes() < 8) {
+            log.error().attr("ledgerId", entry.getLedgerId()).attr("entryId", entry.getEntryId())
+                    .log("Corrupt delay-storage entry shorter than the frame header; skipped");
+            entry.release();
+            failedEntries.increment();
+            return CompletableFuture.completedFuture(null);
+        }
         buf.skipBytes(8);
         ByteBuf body = buf.retainedSlice();
         entry.release();
@@ -773,7 +851,7 @@ public final class TopicDelayRouter implements AutoCloseable {
     // --------------------------------------------------------------------------------------------
 
     private String bucketName(long seq) {
-        return BUCKET_NAME_PREFIX + topic.getName() + "/" + seq;
+        return bucketNamePrefix + seq;
     }
 
     /** Applies the mutation to the registry durable, then returns the applied state. */
@@ -843,8 +921,11 @@ public final class TopicDelayRouter implements AutoCloseable {
         }
 
         List<Long> allBuckets() {
+            // A crash between a seal and the next bucket creation leaves the sealed bucket
+            // also registered as active: dedupe, or recovery would open it twice and split
+            // its index across two bucket objects.
             List<Long> all = new ArrayList<>(sealed);
-            if (activeSeq >= 0) {
+            if (activeSeq >= 0 && !sealed.contains(activeSeq)) {
                 all.add(activeSeq);
             }
             return all;
@@ -904,6 +985,16 @@ public final class TopicDelayRouter implements AutoCloseable {
                 }
                 currentTarget = Long.MAX_VALUE;
             }
+            WriteHandle handle = checkpointHandle;
+            if (handle != null) {
+                checkpointHandle = null;
+                handle.closeAsync().whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        log.warn().exceptionMessage(ex)
+                                .log("Failed to close the checkpoint ledger on unload");
+                    }
+                });
+            }
             for (DelayBucket bucket : buckets.values()) {
                 bucket.ledger.asyncClose(new AsyncCallbacks.CloseCallback() {
                     @Override
@@ -938,6 +1029,17 @@ public final class TopicDelayRouter implements AutoCloseable {
                                     + " it is unreferenced and leaks");
                 }
             }, null);
+        }
+        long checkpoint = checkpointLedgerId;
+        if (checkpoint >= 0) {
+            bookKeeper.newDeleteLedgerOp().withLedgerId(checkpoint).execute()
+                    .whenComplete((__, ex) -> {
+                        if (ex != null) {
+                            log.warn().attr("ledgerId", checkpoint).exceptionMessage(ex)
+                                    .log("Failed to delete the checkpoint ledger on topic"
+                                            + " deletion; it is unreferenced and leaks");
+                        }
+                    });
         }
         close();
     }
@@ -983,6 +1085,8 @@ public final class TopicDelayRouter implements AutoCloseable {
         /** Highest fully drained 512ms key whose rewrites are checkpoint-durable. */
         volatile long drainedThroughBucketTs;
         volatile boolean sealed;
+        /** Appends that are durable but not yet indexed. Guarded by this. */
+        private long inflightAppends;
 
         DelayBucket(long seq, ManagedLedger ledger) {
             this.seq = seq;
@@ -1004,6 +1108,24 @@ public final class TopicDelayRouter implements AutoCloseable {
 
         synchronized long firstBucketTs() {
             return index.isEmpty() ? Long.MAX_VALUE : index.firstLongKey();
+        }
+
+        synchronized void beginAppend() {
+            inflightAppends++;
+        }
+
+        synchronized void endAppend() {
+            inflightAppends--;
+        }
+
+        /**
+         * Reclaim is decided atomically against the index and the in-flight appends: a bucket
+         * with a durable-but-unindexed append must survive, or that entry would be deleted
+         * with the bucket.
+         */
+        synchronized boolean readyToReclaim() {
+            return sealed && index.isEmpty() && inflightAppends == 0
+                    && drainedThroughBucketTs >= roundUp(maxDeliverAt);
         }
 
         boolean trySeal(int maxEntries) {

@@ -63,6 +63,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.common.naming.TopicName;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -168,7 +169,7 @@ public class TopicDelayRouterTest {
         // ledgerId 1 is the business fake; the first bucket gets ledgerId 2.
         assertThat(position).containsExactly(2L, 0L);
         assertThat(router.routedEntries()).isEqualTo(1);
-        assertThat(mlStore).containsKey(TopicDelayRouter.BUCKET_NAME_PREFIX + TOPIC_NAME + "/1");
+        assertThat(mlStore).containsKey(bucketName(1));
     }
 
     @Test
@@ -228,9 +229,9 @@ public class TopicDelayRouterTest {
         // Only the sealed, fully drained bucket 1 is reclaimed; bucket 2 is still active
         // (one entry, cap 2) and stays until it seals and drains or the topic is deleted.
         org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
-                deletedLedgers.contains(TopicDelayRouter.BUCKET_NAME_PREFIX + TOPIC_NAME + "/1"));
-        assertThat(deletedLedgers).doesNotContain(TopicDelayRouter.BUCKET_NAME_PREFIX + TOPIC_NAME + "/2");
-        assertThat(mlStore).containsKey(TopicDelayRouter.BUCKET_NAME_PREFIX + TOPIC_NAME + "/2");
+                deletedLedgers.contains(bucketName(1)));
+        assertThat(deletedLedgers).doesNotContain(bucketName(2));
+        assertThat(mlStore).containsKey(bucketName(2));
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -294,6 +295,40 @@ public class TopicDelayRouterTest {
         verify(businessLedger, timeout(3000).times(1)).asyncAddEntry(any(ByteBuf.class), any(), any());
     }
 
+    @Test
+    public void recoveredDrainedSealedBucketIsReclaimed() throws Exception {
+        router.close(); // not used: the state below simulates a crash after delivery, before reclaim
+        long deliverAt = System.currentTimeMillis() - 60_000; // long due
+        ByteBuf framed = Unpooled.buffer(8 + 4);
+        framed.writeLong(deliverAt);
+        framed.writeBytes("done".getBytes(StandardCharsets.UTF_8));
+        byte[] entry = new byte[framed.readableBytes()];
+        framed.getBytes(0, entry);
+        framed.release();
+        mlStore.put(bucketName(1), new CopyOnWriteArrayList<>(List.of(entry)));
+
+        // The checkpoint says bucket 1 is drained through the entry's bucket key.
+        long checkpointLedger = 99;
+        java.nio.ByteBuffer record = java.nio.ByteBuffer.allocate(16);
+        record.putLong(1).putLong(TopicDelayRouter.roundUp(deliverAt));
+        checkpointStore.put(checkpointLedger,
+                new CopyOnWriteArrayList<>(List.of(record.array())));
+        mlProperties.get("business").put(TopicDelayRouter.REGISTRY_PROPERTY,
+                "active=1;sealed=1;ckpt=" + checkpointLedger);
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+
+        // The index comes up empty (the watermark covers the only entry) and the bucket is
+        // sealed: the recovery-completion round must reclaim it — otherwise it leaks forever —
+        // and the covered entry must not be redelivered.
+        org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS)
+                .until(() -> deletedLedgers.contains(bucketName(1)));
+        verify(businessLedger, org.mockito.Mockito.never())
+                .asyncAddEntry(any(ByteBuf.class), any(), any());
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Lifecycle
     // ---------------------------------------------------------------------------------------------
@@ -307,7 +342,7 @@ public class TopicDelayRouterTest {
 
         verify(businessLedger, timeout(8000).times(2)).asyncAddEntry(any(ByteBuf.class), any(), any());
         org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
-                deletedLedgers.contains(TopicDelayRouter.BUCKET_NAME_PREFIX + TOPIC_NAME + "/1"));
+                deletedLedgers.contains(bucketName(1)));
     }
 
     @Test
@@ -317,7 +352,7 @@ public class TopicDelayRouterTest {
         router.delete();
 
         assertThat(deletedLedgers)
-                .contains(TopicDelayRouter.BUCKET_NAME_PREFIX + TOPIC_NAME + "/1");
+                .contains(bucketName(1));
         assertThat(router.routedEntries()).isEqualTo(1);
     }
 
@@ -509,6 +544,12 @@ public class TopicDelayRouterTest {
         LedgerEntries ledgerEntries = mock(LedgerEntries.class);
         when(ledgerEntries.iterator()).thenReturn(entries.iterator());
         return ledgerEntries;
+    }
+
+    /** Same encoding as the router: scheme-free persistence naming, a valid ML name. */
+    private static String bucketName(long seq) {
+        return TopicDelayRouter.BUCKET_NAME_PREFIX
+                + TopicName.get(TOPIC_NAME).getPersistenceNamingEncoding() + "/" + seq;
     }
 
     private static ByteBuf payload(String value) {
