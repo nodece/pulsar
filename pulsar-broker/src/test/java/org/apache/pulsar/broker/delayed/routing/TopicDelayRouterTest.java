@@ -63,7 +63,10 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.protocol.Commands;
+import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -178,8 +181,21 @@ public class TopicDelayRouterTest {
 
         ArgumentCaptor<ByteBuf> body = ArgumentCaptor.forClass(ByteBuf.class);
         verify(businessLedger, timeout(8000)).asyncAddEntry(body.capture(), any(), any());
-        assertThat(asString(body.getValue())).isEqualTo("hello");
+        assertThat(payloadOf(body.getValue())).isEqualTo("hello");
         assertThat(router.rewrittenEntries()).isEqualTo(1);
+    }
+
+    @Test
+    public void stripsDeliverAtTimeWhenRewriting() {
+        long deliverAt = System.currentTimeMillis() + 200;
+        router.append(deliverAt, delayedPayload("stripped", deliverAt));
+
+        Awaitility.await().atMost(8, TimeUnit.SECONDS)
+                .until(() -> !businessEntries.isEmpty());
+        ByteBuf rewritten = Unpooled.wrappedBuffer(businessEntries.get(0));
+        MessageMetadata metadata = Commands.parseMessageMetadata(rewritten);
+        assertThat(metadata.hasDeliverAtTime()).isFalse();
+        assertThat(payloadOf(Unpooled.wrappedBuffer(businessEntries.get(0)))).isEqualTo("stripped");
     }
 
     @Test
@@ -201,12 +217,12 @@ public class TopicDelayRouterTest {
 
         ArgumentCaptor<ByteBuf> first = ArgumentCaptor.forClass(ByteBuf.class);
         verify(businessLedger, timeout(5000)).asyncAddEntry(first.capture(), any(), any());
-        assertThat(asString(first.getValue())).isEqualTo("first");
+        assertThat(payloadOf(first.getValue())).isEqualTo("first");
 
         // A fresh captor: the times(2) verification re-captures every matching invocation.
         ArgumentCaptor<ByteBuf> all = ArgumentCaptor.forClass(ByteBuf.class);
         verify(businessLedger, timeout(10000).times(2)).asyncAddEntry(all.capture(), any(), any());
-        assertThat(all.getAllValues()).extracting(this::asString)
+        assertThat(all.getAllValues()).extracting(this::payloadOf)
                 .containsExactly("first", "second");
     }
 
@@ -224,11 +240,11 @@ public class TopicDelayRouterTest {
 
         ArgumentCaptor<ByteBuf> bodies = ArgumentCaptor.forClass(ByteBuf.class);
         verify(businessLedger, timeout(8000).times(3)).asyncAddEntry(bodies.capture(), any(), any());
-        assertThat(bodies.getAllValues()).extracting(this::asString)
+        assertThat(bodies.getAllValues()).extracting(this::payloadOf)
                 .containsExactlyInAnyOrder("a", "b", "c");
         // Only the sealed, fully drained bucket 1 is reclaimed; bucket 2 is still active
         // (one entry, cap 2) and stays until it seals and drains or the topic is deleted.
-        org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
+        Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
                 deletedLedgers.contains(bucketName(1)));
         assertThat(deletedLedgers).doesNotContain(bucketName(2));
         assertThat(mlStore).containsKey(bucketName(2));
@@ -277,7 +293,7 @@ public class TopicDelayRouterTest {
 
         ArgumentCaptor<ByteBuf> bodies = ArgumentCaptor.forClass(ByteBuf.class);
         verify(businessLedger, timeout(15000)).asyncAddEntry(bodies.capture(), any(), any());
-        assertThat(asString(bodies.getValue())).isEqualTo("survivor");
+        assertThat(payloadOf(bodies.getValue())).isEqualTo("survivor");
     }
 
     @Test
@@ -323,7 +339,7 @@ public class TopicDelayRouterTest {
         // The index comes up empty (the watermark covers the only entry) and the bucket is
         // sealed: the recovery-completion round must reclaim it — otherwise it leaks forever —
         // and the covered entry must not be redelivered.
-        org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS)
+        Awaitility.await().atMost(8, TimeUnit.SECONDS)
                 .until(() -> deletedLedgers.contains(bucketName(1)));
         verify(businessLedger, org.mockito.Mockito.never())
                 .asyncAddEntry(any(ByteBuf.class), any(), any());
@@ -341,7 +357,7 @@ public class TopicDelayRouterTest {
         router.append(now + 200, payload("sealer")); // seals bucket 1
 
         verify(businessLedger, timeout(8000).times(2)).asyncAddEntry(any(ByteBuf.class), any(), any());
-        org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
+        Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
                 deletedLedgers.contains(bucketName(1)));
     }
 
@@ -552,13 +568,34 @@ public class TopicDelayRouterTest {
                 + TopicName.get(TOPIC_NAME).getPersistenceNamingEncoding() + "/" + seq;
     }
 
+    /** A real headers-and-payload frame: metadata (no deliverAt) followed by the raw payload. */
     private static ByteBuf payload(String value) {
-        return Unpooled.wrappedBuffer(value.getBytes(StandardCharsets.UTF_8));
+        return frame(validMetadata(), value);
     }
 
-    private String asString(ByteBuf body) {
-        byte[] bytes = new byte[body.readableBytes()];
-        body.getBytes(body.readerIndex(), bytes);
+    /** A headers-and-payload frame whose metadata carries the given deliverAtTime. */
+    private static ByteBuf delayedPayload(String value, long deliverAtTime) {
+        return frame(validMetadata().setDeliverAtTime(deliverAtTime), value);
+    }
+
+    private static MessageMetadata validMetadata() {
+        return new MessageMetadata().setProducerName("test-producer").setSequenceId(1L).setPublishTime(0L);
+    }
+
+    private static ByteBuf frame(MessageMetadata metadata, String value) {
+        ByteBuf buffer = Unpooled.buffer();
+        buffer.writeInt(metadata.getSerializedSize());
+        metadata.writeTo(buffer);
+        buffer.writeBytes(value.getBytes(StandardCharsets.UTF_8));
+        return buffer;
+    }
+
+    /** Extracts the payload after the metadata block from a rewritten business-ledger body. */
+    private String payloadOf(ByteBuf body) {
+        ByteBuf copy = body.duplicate();
+        Commands.parseMessageMetadata(copy);
+        byte[] bytes = new byte[copy.readableBytes()];
+        copy.getBytes(copy.readerIndex(), bytes);
         return new String(bytes, StandardCharsets.UTF_8);
     }
 }
