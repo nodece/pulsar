@@ -450,6 +450,18 @@ public class ServiceConfiguration implements PulsarConfiguration {
     )
     private boolean delayedDeliveryWriteRoutingEnabled = false;
 
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum number of entries in a delay-routing bucket before it is sealed (experimental).")
+    private int delayedDeliveryWriteRoutingBucketMaxEntries = 500_000;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum total size in bytes of a delay-routing bucket before it is sealed (experimental).")
+    private long delayedDeliveryWriteRoutingBucketMaxBytes = 128L * 1024 * 1024;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum age in milliseconds of a delay-routing bucket before it is sealed (experimental).")
+    private long delayedDeliveryWriteRoutingBucketMaxAgeMillis = 300_000;
+
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
             Class name of the factory that implements the delayed deliver tracker.
