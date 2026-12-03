@@ -1,0 +1,564 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pulsar.broker.delayed.routing;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.mockito.Answers.RETURNS_SELF;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.api.CreateBuilder;
+import org.apache.bookkeeper.client.api.DeleteBuilder;
+import org.apache.bookkeeper.client.api.LedgerEntries;
+import org.apache.bookkeeper.client.api.LedgerEntry;
+import org.apache.bookkeeper.client.api.OpenBuilder;
+import org.apache.bookkeeper.client.api.ReadHandle;
+import org.apache.bookkeeper.client.api.WriteHandle;
+import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedLedger;
+import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
+import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.common.naming.TopicName;
+import org.mockito.ArgumentCaptor;
+import org.testng.annotations.AfterMethod;
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.Test;
+
+/**
+ * Exercises {@link TopicDelayRouter} against in-memory managed-ledger and BookKeeper doubles:
+ * the producer-visible position, the due-timer behavior, sealing, write-back failures with
+ * bounded retry, recovery after "unload" (registry + scan + checkpoint watermark), reclaim
+ * and delete.
+ */
+public class TopicDelayRouterTest {
+
+    private static final String TOPIC_NAME = "persistent://tns/ns/topic";
+
+    /** name → entries (framed bytes), standing in for the managed-ledger factory store. */
+    private final Map<String, List<byte[]>> mlStore = new ConcurrentHashMap<>();
+    /** name → properties, standing in for the managed-ledger metadata. */
+    private final Map<String, Map<String, String>> mlProperties = new ConcurrentHashMap<>();
+    private final List<String> deletedLedgers = new CopyOnWriteArrayList<>();
+    private final AtomicLong ledgerIds = new AtomicLong();
+
+    /** checkpoint ledger id → records, standing in for the BookKeeper checkpoint ledger. */
+    private final Map<Long, List<byte[]>> checkpointStore = new ConcurrentHashMap<>();
+    private final AtomicLong checkpointIds = new AtomicLong(100);
+
+    private ScheduledExecutorService executor;
+    private ManagedLedgerFactory factory;
+    private ManagedLedger businessLedger;
+    private List<byte[]> businessEntries;
+    private TopicDelayRouter router;
+
+    @BeforeMethod
+    void setUp() throws Exception {
+        // TestNG runs all methods on one instance: reset the fake stores per method.
+        mlStore.clear();
+        mlProperties.clear();
+        deletedLedgers.clear();
+        ledgerIds.set(0);
+        checkpointStore.clear();
+        checkpointIds.set(100);
+        executor = Executors.newSingleThreadScheduledExecutor();
+
+        factory = mock(ManagedLedgerFactory.class);
+        doAnswer(inv -> {
+            // A real factory creates the managed ledger when opening a name that does not exist.
+            String name = inv.getArgument(0);
+            AsyncCallbacks.OpenLedgerCallback cb = inv.getArgument(2);
+            mlStore.computeIfAbsent(name, k -> new CopyOnWriteArrayList<>());
+            mlProperties.computeIfAbsent(name, k -> new ConcurrentHashMap<>());
+            cb.openLedgerComplete(fakeLedger(name), null);
+            return null;
+        }).when(factory).asyncOpen(any(), any(ManagedLedgerConfig.class),
+                any(AsyncCallbacks.OpenLedgerCallback.class), any(), any());
+        doAnswer(inv -> {
+            String name = inv.getArgument(0);
+            AsyncCallbacks.DeleteLedgerCallback cb = inv.getArgument(1);
+            if (mlStore.remove(name) != null) {
+                mlProperties.remove(name);
+                deletedLedgers.add(name);
+                cb.deleteLedgerComplete(null);
+            } else {
+                cb.deleteLedgerFailed(new ManagedLedgerException("Managed ledger not found: " + name), null);
+            }
+            return null;
+        }).when(factory).asyncDelete(any(), any(AsyncCallbacks.DeleteLedgerCallback.class), any());
+
+        BookKeeper bookKeeper = mockBookKeeper();
+
+        PulsarService pulsar = mock(PulsarService.class);
+        when(pulsar.getDefaultManagedLedgerFactory()).thenReturn(factory);
+        when(pulsar.getBookKeeperClient()).thenReturn(bookKeeper);
+        when(pulsar.getConfig()).thenReturn(serviceConfig());
+        when(pulsar.getExecutor()).thenReturn(executor);
+
+        businessEntries = mlStore.computeIfAbsent("business", k -> new CopyOnWriteArrayList<>());
+        mlProperties.computeIfAbsent("business", k -> new ConcurrentHashMap<>());
+        businessLedger = fakeLedger("business");
+
+        PersistentTopic topic = mock(PersistentTopic.class);
+        when(topic.getName()).thenReturn(TOPIC_NAME);
+        when(topic.getManagedLedger()).thenReturn(businessLedger);
+
+        router = new TopicDelayRouter(topic, pulsar);
+        router.start();
+    }
+
+    @AfterMethod
+    void tearDown() {
+        router.close();
+        executor.shutdownNow();
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Write path
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    public void appendReturnsBucketPosition() throws Exception {
+        long[] position = router.append(System.currentTimeMillis() + 60_000, payload("hello"))
+                .get(5, TimeUnit.SECONDS);
+
+        // ledgerId 1 is the business fake; the first bucket gets ledgerId 2.
+        assertThat(position).containsExactly(2L, 0L);
+        assertThat(router.routedEntries()).isEqualTo(1);
+        assertThat(mlStore).containsKey(bucketName(1));
+    }
+
+    @Test
+    public void rewritesToBusinessLedgerWhenDue() {
+        router.append(System.currentTimeMillis() + 300, payload("hello"));
+
+        ArgumentCaptor<ByteBuf> body = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(8000)).asyncAddEntry(body.capture(), any(), any());
+        assertThat(asString(body.getValue())).isEqualTo("hello");
+        assertThat(router.rewrittenEntries()).isEqualTo(1);
+    }
+
+    @Test
+    public void holdsBackUntilDueThenDelivers() throws Exception {
+        router.append(System.currentTimeMillis() + 1500, payload("later"));
+
+        Thread.sleep(700);
+        verify(businessLedger, org.mockito.Mockito.never())
+                .asyncAddEntry(any(ByteBuf.class), any(), any());
+
+        verify(businessLedger, timeout(8000)).asyncAddEntry(any(ByteBuf.class), any(), any());
+    }
+
+    @Test
+    public void heldBackKeyRearmsTheTimer() {
+        long now = System.currentTimeMillis();
+        router.append(now + 200, payload("first"));
+        router.append(now + 2500, payload("second"));
+
+        ArgumentCaptor<ByteBuf> first = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(5000)).asyncAddEntry(first.capture(), any(), any());
+        assertThat(asString(first.getValue())).isEqualTo("first");
+
+        // A fresh captor: the times(2) verification re-captures every matching invocation.
+        ArgumentCaptor<ByteBuf> all = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(10000).times(2)).asyncAddEntry(all.capture(), any(), any());
+        assertThat(all.getAllValues()).extracting(this::asString)
+                .containsExactly("first", "second");
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Sealing
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    public void sealsAndContinuesInANewBucket() {
+        router.overrideBucketMaxEntriesForTest(2);
+        long now = System.currentTimeMillis();
+        router.append(now + 200, payload("a"));
+        router.append(now + 200, payload("b"));
+        router.append(now + 200, payload("c")); // seals bucket 1, lands in bucket 2
+
+        ArgumentCaptor<ByteBuf> bodies = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(8000).times(3)).asyncAddEntry(bodies.capture(), any(), any());
+        assertThat(bodies.getAllValues()).extracting(this::asString)
+                .containsExactlyInAnyOrder("a", "b", "c");
+        // Only the sealed, fully drained bucket 1 is reclaimed; bucket 2 is still active
+        // (one entry, cap 2) and stays until it seals and drains or the topic is deleted.
+        org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
+                deletedLedgers.contains(bucketName(1)));
+        assertThat(deletedLedgers).doesNotContain(bucketName(2));
+        assertThat(mlStore).containsKey(bucketName(2));
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Failure retry
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    public void failedRewriteIsRetriedOnTheNextRound() {
+        doAnswer(inv -> {
+            AsyncCallbacks.AddEntryCallback cb = inv.getArgument(1);
+            cb.addFailed(new ManagedLedgerException("business ledger unavailable"), null);
+            return null;
+        }).doAnswer(inv -> {
+            ByteBuf body = inv.getArgument(0);
+            AsyncCallbacks.AddEntryCallback cb = inv.getArgument(1);
+            captureBusiness(body);
+            cb.addComplete(PositionFactory.create(999, 0), body, null);
+            return null;
+        }).when(businessLedger).asyncAddEntry(any(ByteBuf.class), any(), any());
+
+        router.append(System.currentTimeMillis() + 200, payload("retry-me"));
+
+        // The first rewrite fails, the entry re-enters the index and is retried on the next tick.
+        verify(businessLedger, timeout(10000).times(2)).asyncAddEntry(any(ByteBuf.class), any(), any());
+        assertThat(router.failedEntries()).isEqualTo(1);
+        assertThat(router.rewrittenEntries()).isEqualTo(1);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Recovery
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    public void recoveryAfterUnloadDeliversPendingEntries() throws Exception {
+        long due = System.currentTimeMillis() + 5000;
+        assertThat(router.append(due, payload("survivor")).get(5, TimeUnit.SECONDS)).isNotNull();
+
+        router.close(); // unload: buckets, registry and checkpoints stay in the fake factory
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+
+        ArgumentCaptor<ByteBuf> bodies = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(15000)).asyncAddEntry(bodies.capture(), any(), any());
+        assertThat(asString(bodies.getValue())).isEqualTo("survivor");
+    }
+
+    @Test
+    public void checkpointSuppressesRedeliveryAfterRecovery() throws Exception {
+        router.append(System.currentTimeMillis() + 200, payload("once")).get(5, TimeUnit.SECONDS);
+        verify(businessLedger, timeout(8000)).asyncAddEntry(any(ByteBuf.class), any(), any());
+        // Let the checkpoint append land (it is async and best-effort).
+        awaitCheckpointRecorded();
+
+        router.close();
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+
+        // The watermark from the checkpoint ledger skips the delivered entry on the recovery scan.
+        verify(businessLedger, timeout(3000).times(1)).asyncAddEntry(any(ByteBuf.class), any(), any());
+    }
+
+    @Test
+    public void recoveredDrainedSealedBucketIsReclaimed() throws Exception {
+        router.close(); // not used: the state below simulates a crash after delivery, before reclaim
+        long deliverAt = System.currentTimeMillis() - 60_000; // long due
+        ByteBuf framed = Unpooled.buffer(8 + 4);
+        framed.writeLong(deliverAt);
+        framed.writeBytes("done".getBytes(StandardCharsets.UTF_8));
+        byte[] entry = new byte[framed.readableBytes()];
+        framed.getBytes(0, entry);
+        framed.release();
+        mlStore.put(bucketName(1), new CopyOnWriteArrayList<>(List.of(entry)));
+
+        // The checkpoint says bucket 1 is drained through the entry's bucket key.
+        long checkpointLedger = 99;
+        java.nio.ByteBuffer record = java.nio.ByteBuffer.allocate(16);
+        record.putLong(1).putLong(TopicDelayRouter.roundUp(deliverAt));
+        checkpointStore.put(checkpointLedger,
+                new CopyOnWriteArrayList<>(List.of(record.array())));
+        mlProperties.get("business").put(TopicDelayRouter.REGISTRY_PROPERTY,
+                "active=1;sealed=1;ckpt=" + checkpointLedger);
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+
+        // The index comes up empty (the watermark covers the only entry) and the bucket is
+        // sealed: the recovery-completion round must reclaim it — otherwise it leaks forever —
+        // and the covered entry must not be redelivered.
+        org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS)
+                .until(() -> deletedLedgers.contains(bucketName(1)));
+        verify(businessLedger, org.mockito.Mockito.never())
+                .asyncAddEntry(any(ByteBuf.class), any(), any());
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Lifecycle
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    public void reclaimDeletesFullyDrainedSealedBucket() {
+        router.overrideBucketMaxEntriesForTest(1);
+        long now = System.currentTimeMillis();
+        router.append(now + 200, payload("short"));
+        router.append(now + 200, payload("sealer")); // seals bucket 1
+
+        verify(businessLedger, timeout(8000).times(2)).asyncAddEntry(any(ByteBuf.class), any(), any());
+        org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
+                deletedLedgers.contains(bucketName(1)));
+    }
+
+    @Test
+    public void deleteRemovesEveryBucket() throws Exception {
+        long now = System.currentTimeMillis();
+        router.append(now + 60_000, payload("pending")).get(5, TimeUnit.SECONDS);
+        router.delete();
+
+        assertThat(deletedLedgers)
+                .contains(bucketName(1));
+        assertThat(router.routedEntries()).isEqualTo(1);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Index math
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    public void roundsUpStrictly() {
+        assertThat(TopicDelayRouter.roundUp(0)).isEqualTo(0);
+        assertThat(TopicDelayRouter.roundUp(1)).isEqualTo(512);
+        assertThat(TopicDelayRouter.roundUp(512)).isEqualTo(512);
+        assertThat(TopicDelayRouter.roundUp(513)).isEqualTo(1024);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Fakes
+    // ---------------------------------------------------------------------------------------------
+
+    private TopicDelayRouter newRouter() {
+        BookKeeper bookKeeper = mockBookKeeper();
+        PulsarService pulsar = mock(PulsarService.class);
+        when(pulsar.getDefaultManagedLedgerFactory()).thenReturn(factory);
+        when(pulsar.getBookKeeperClient()).thenReturn(bookKeeper);
+        when(pulsar.getConfig()).thenReturn(serviceConfig());
+        when(pulsar.getExecutor()).thenReturn(executor);
+        PersistentTopic topic = mock(PersistentTopic.class);
+        when(topic.getName()).thenReturn(TOPIC_NAME);
+        when(topic.getManagedLedger()).thenReturn(businessLedger);
+        return new TopicDelayRouter(topic, pulsar);
+    }
+
+    private ServiceConfiguration serviceConfig() {
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setManagedLedgerDefaultEnsembleSize(1);
+        config.setManagedLedgerDefaultWriteQuorum(1);
+        config.setManagedLedgerDefaultAckQuorum(1);
+        config.setDelayedDeliveryTickTimeMillis(100);
+        return config;
+    }
+
+    private BookKeeper mockBookKeeper() {
+        BookKeeper bookKeeper = mock(BookKeeper.class);
+
+        CreateBuilder createBuilder = mock(CreateBuilder.class, RETURNS_SELF);
+        when(createBuilder.execute()).thenAnswer(inv -> {
+            long id = checkpointIds.incrementAndGet();
+            checkpointStore.put(id, new CopyOnWriteArrayList<>());
+            WriteHandle handle = mock(WriteHandle.class);
+            when(handle.getId()).thenReturn(id);
+            when(handle.appendAsync(any(ByteBuf.class))).thenAnswer(appendInv -> {
+                ByteBuf record = appendInv.getArgument(0);
+                byte[] copy = new byte[record.readableBytes()];
+                record.getBytes(record.readerIndex(), copy);
+                checkpointStore.get(id).add(copy);
+                return CompletableFuture.completedFuture((long) checkpointStore.get(id).size() - 1);
+            });
+            return CompletableFuture.completedFuture(handle);
+        });
+        when(bookKeeper.newCreateLedgerOp()).thenReturn(createBuilder);
+
+        AtomicLong openRequested = new AtomicLong(-1);
+        OpenBuilder openBuilder = mock(OpenBuilder.class);
+        when(openBuilder.withLedgerId(anyLong())).thenAnswer(inv -> {
+            openRequested.set(inv.getArgument(0));
+            return openBuilder;
+        });
+        when(openBuilder.withDigestType(any())).thenReturn(openBuilder);
+        when(openBuilder.withPassword(any())).thenReturn(openBuilder);
+        when(openBuilder.execute()).thenAnswer(inv -> {
+            long id = openRequested.get();
+            List<byte[]> records = checkpointStore.getOrDefault(id, List.of());
+            ReadHandle readHandle = mock(ReadHandle.class);
+            when(readHandle.getLastAddConfirmed())
+                    .thenReturn((long) records.size() - 1);
+            when(readHandle.readAsync(anyLong(), anyLong())).thenAnswer(readInv -> {
+                long from = readInv.getArgument(0);
+                long to = readInv.getArgument(1);
+                List<LedgerEntry> entries = new ArrayList<>();
+                for (long i = from; i <= to && i < records.size(); i++) {
+                    entries.add(fakeCheckpointEntry(id, i, records.get((int) i)));
+                }
+                return CompletableFuture.completedFuture(fakeLedgerEntries(entries));
+            });
+            return CompletableFuture.completedFuture(readHandle);
+        });
+        when(bookKeeper.newOpenLedgerOp()).thenReturn(openBuilder);
+
+        DeleteBuilder deleteBuilder = mock(DeleteBuilder.class);
+        AtomicLong deleteRequested = new AtomicLong(-1);
+        when(deleteBuilder.withLedgerId(anyLong())).thenAnswer(inv -> {
+            deleteRequested.set(inv.getArgument(0));
+            return deleteBuilder;
+        });
+        when(deleteBuilder.execute()).thenAnswer(inv -> {
+            checkpointStore.remove(deleteRequested.get());
+            return CompletableFuture.completedFuture(null);
+        });
+        when(bookKeeper.newDeleteLedgerOp()).thenReturn(deleteBuilder);
+
+        return bookKeeper;
+    }
+
+    private void awaitCheckpointRecorded() throws Exception {
+        for (int i = 0; i < 50 && checkpointStore.isEmpty(); i++) {
+            Thread.sleep(100);
+        }
+        assertThat(checkpointStore).isNotEmpty();
+        // The checkpoint append itself is async: give it a moment to land.
+        Thread.sleep(300);
+    }
+
+    private void captureBusiness(ByteBuf body) {
+        byte[] copy = new byte[body.readableBytes()];
+        body.getBytes(body.readerIndex(), copy);
+        businessEntries.add(copy);
+    }
+
+    /** Builds the managed-ledger double the factory hands out for the given name. */
+    private ManagedLedger fakeLedger(String name) {
+        long ledgerId = ledgerIds.incrementAndGet();
+        List<byte[]> store = mlStore.computeIfAbsent(name, k -> new CopyOnWriteArrayList<>());
+        Map<String, String> properties = mlProperties.computeIfAbsent(name, k -> new ConcurrentHashMap<>());
+        ManagedLedger ledger = mock(ManagedLedger.class);
+        when(ledger.getName()).thenReturn(name);
+        when(ledger.getNumberOfEntries()).thenAnswer(inv -> (long) store.size());
+        doAnswer(inv -> {
+            NavigableMap<Long, ManagedLedgerInfo.LedgerInfo> ledgers = new TreeMap<>();
+            ManagedLedgerInfo.LedgerInfo info = new ManagedLedgerInfo.LedgerInfo();
+            info.setLedgerId(ledgerId);
+            info.setEntries(store.size());
+            ledgers.put(ledgerId, info);
+            return ledgers;
+        }).when(ledger).getLedgersInfo();
+        when(ledger.getProperties()).thenReturn(properties);
+        doAnswer(inv -> {
+            String key = inv.getArgument(0);
+            String value = inv.getArgument(1);
+            AsyncCallbacks.UpdatePropertiesCallback cb = inv.getArgument(2);
+            properties.put(key, value);
+            cb.updatePropertiesComplete(properties, null);
+            return null;
+        }).when(ledger).asyncSetProperty(any(), any(), any(AsyncCallbacks.UpdatePropertiesCallback.class), any());
+        doAnswer(inv -> {
+            ByteBuf framed = inv.getArgument(0);
+            AsyncCallbacks.AddEntryCallback cb = inv.getArgument(1);
+            byte[] copy = new byte[framed.readableBytes()];
+            framed.getBytes(framed.readerIndex(), copy);
+            store.add(copy);
+            cb.addComplete(PositionFactory.create(ledgerId, store.size() - 1), framed, null);
+            return null;
+        }).when(ledger).asyncAddEntry(any(ByteBuf.class), any(), any());
+        doAnswer(inv -> {
+            Position position = inv.getArgument(0);
+            AsyncCallbacks.ReadEntryCallback cb = inv.getArgument(1);
+            byte[] framed = store.get((int) position.getEntryId());
+            if (framed == null) {
+                cb.readEntryFailed(new ManagedLedgerException("entry not found"), null);
+            } else {
+                cb.readEntryComplete(fakeMlEntry(position.getLedgerId(), position.getEntryId(), framed), null);
+            }
+            return null;
+        }).when(ledger).asyncReadEntry(any(), any(AsyncCallbacks.ReadEntryCallback.class), any());
+        doAnswer(inv -> {
+            AsyncCallbacks.CloseCallback cb = inv.getArgument(0);
+            cb.closeComplete(null);
+            return null;
+        }).when(ledger).asyncClose(any(AsyncCallbacks.CloseCallback.class), any());
+        return ledger;
+    }
+
+    private static Entry fakeMlEntry(long ledgerId, long entryId, byte[] framed) {
+        Entry entry = mock(Entry.class);
+        when(entry.getLedgerId()).thenReturn(ledgerId);
+        when(entry.getEntryId()).thenReturn(entryId);
+        when(entry.getDataBuffer()).thenReturn(Unpooled.wrappedBuffer(framed));
+        return entry;
+    }
+
+    private static LedgerEntry fakeCheckpointEntry(long ledgerId, long entryId, byte[] record) {
+        LedgerEntry entry = mock(LedgerEntry.class);
+        when(entry.getLedgerId()).thenReturn(ledgerId);
+        when(entry.getEntryId()).thenReturn(entryId);
+        when(entry.getEntryBuffer()).thenReturn(Unpooled.wrappedBuffer(record));
+        return entry;
+    }
+
+    private static LedgerEntries fakeLedgerEntries(List<LedgerEntry> entries) {
+        LedgerEntries ledgerEntries = mock(LedgerEntries.class);
+        when(ledgerEntries.iterator()).thenReturn(entries.iterator());
+        return ledgerEntries;
+    }
+
+    /** Same encoding as the router: scheme-free persistence naming, a valid ML name. */
+    private static String bucketName(long seq) {
+        return TopicDelayRouter.BUCKET_NAME_PREFIX
+                + TopicName.get(TOPIC_NAME).getPersistenceNamingEncoding() + "/" + seq;
+    }
+
+    private static ByteBuf payload(String value) {
+        return Unpooled.wrappedBuffer(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private String asString(ByteBuf body) {
+        byte[] bytes = new byte[body.readableBytes()];
+        body.getBytes(body.readerIndex(), bytes);
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+}
