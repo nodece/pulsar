@@ -462,6 +462,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
             doc = "Maximum age in milliseconds of a delay-routing bucket before it is sealed (experimental).")
     private long delayedDeliveryWriteRoutingBucketMaxAgeMillis = 300_000;
 
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum gap between entry ids coalesced into a single range read while draining"
+                    + " due delayed messages (experimental).")
+    private int delayedDeliveryWriteRoutingReadCoalesceMaxGap = 8;
+
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
             Class name of the factory that implements the delayed deliver tracker.

@@ -23,9 +23,14 @@ import io.netty.buffer.Unpooled;
 import it.unimi.dsi.fastutil.longs.Long2ObjectRBTreeMap;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
@@ -82,17 +87,17 @@ import org.apache.pulsar.common.util.collections.LongBitmaps;
  * <li><b>Timer</b>: exact next-due one-shot modeled on
  * {@code AbstractDelayedDeliveryTracker.updateTimer()}.</li>
  * <li><b>Drain</b>: pops whole 512ms buckets (buckets are enumerated in {@code (bucketTs, seq)}
- * order but drained concurrently, so no global deliver-at ordering is promised), reads each body
- * and rewrites it <b>directly</b> to the business managed ledger (bypassing
- * {@code publishMessage}: no routing re-check, no dedup). Rewritten metadata has its
- * {@code deliverAtTime} stripped. The per-bucket drained-through bucket key is checkpointed to a
- * small raw-BK ledger only after the rewrites it covers are durable — at-least-once with a
- * bounded duplicate window of one 512ms bucket.</li>
+ * order but drained concurrently, so no global deliver-at ordering is promised), reads the bodies
+ * through coalesced range reads when the storage supports them, and rewrites them <b>directly</b>
+ * to the business managed ledger (bypassing {@code publishMessage}: no routing re-check, no
+ * dedup). Rewritten metadata has its {@code deliverAtTime} stripped. The per-bucket
+ * drained-through bucket key is checkpointed to a small raw-BK ledger only after the rewrites it
+ * covers are durable — at-least-once with a bounded duplicate window of one 512ms bucket.</li>
  * </ul>
  *
  * <p>Deferred by design (follow-up phases, see the design doc): index segment persistence and
- * lazy loading, position-coalesced batch reads, far-future dormancy, long-tail compaction,
- * delay-scoped producer dedup, GC skipping, and read-amplification upgrades.
+ * lazy loading, far-future dormancy, long-tail compaction, delay-scoped producer dedup, GC
+ * skipping, and read-amplification upgrades.
  */
 @CustomLog
 public final class TopicDelayRouter implements AutoCloseable {
@@ -120,6 +125,9 @@ public final class TopicDelayRouter implements AutoCloseable {
     private final int ackQuorum;
     private final long tickTimeMillis;
     private final ScheduledExecutorService executor;
+
+    /** Maximum entry-id gap coalesced into one range read during a drain. */
+    private final int readCoalesceMaxGap;
 
     /** Precomputed bucket-name prefix (scheme-free persistence encoding — a valid ML name). */
     private final String bucketNamePrefix;
@@ -187,6 +195,12 @@ public final class TopicDelayRouter implements AutoCloseable {
     private final LongAdder rewrittenEntries = new LongAdder();
     private final LongAdder failedEntries = new LongAdder();
     private final LongAdder recoveredBuckets = new LongAdder();
+    /** Range reads issued by the coalesced drain path. */
+    private final LongAdder rangeReads = new LongAdder();
+    /** Bytes read by range reads, including the holes skipped between coalesced entries. */
+    private final LongAdder rangeReadBytes = new LongAdder();
+    /** Of {@link #rangeReadBytes}, the bytes of entries actually due and rewritten. */
+    private final LongAdder rangeUsefulBytes = new LongAdder();
 
     public TopicDelayRouter(PersistentTopic topic, PulsarService pulsar) {
         this.topic = topic;
@@ -209,6 +223,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                 128L * 1024 * 1024);
         this.bucketMaxAgeMillis = positiveOr(config.getDelayedDeliveryWriteRoutingBucketMaxAgeMillis(),
                 300_000);
+        this.readCoalesceMaxGap = positiveOr(config.getDelayedDeliveryWriteRoutingReadCoalesceMaxGap(), 8);
         this.executor = pulsar.getExecutor();
         // The raw topic name carries a "persistent://" scheme whose "//" would create an empty
         // (illegal) path segment in the metadata store — use the scheme-free encoding instead.
@@ -713,13 +728,9 @@ public final class TopicDelayRouter implements AutoCloseable {
             return CompletableFuture.completedFuture(null);
         }
 
-        List<CompletableFuture<Void>> writes = new ArrayList<>();
-        for (Popped pop : popped) {
-            writes.add(readEntry(bucket.ledger,
-                            PositionFactory.create(pop.ledgerId, pop.entryId))
-                    .thenCompose(this::stripHeader)
-                    .thenCompose(this::rewriteToBusinessLedger));
-        }
+        List<CompletableFuture<Void>> writes = bucket.ledger.supportsReadEntriesRange()
+                ? coalescedWrites(bucket, popped)
+                : perEntryWrites(bucket, popped);
         return CompletableFuture.allOf(writes.toArray(new CompletableFuture[0]))
                 .handle((__, ex) -> null) // failures handled per-entry below
                 .thenCompose(__ -> {
@@ -768,6 +779,107 @@ public final class TopicDelayRouter implements AutoCloseable {
                     }
                     return CompletableFuture.completedFuture(null);
                 });
+    }
+
+    /** Original one-read-per-entry path, kept for managed ledgers without range-read support. */
+    private List<CompletableFuture<Void>> perEntryWrites(DelayBucket bucket, List<Popped> popped) {
+        List<CompletableFuture<Void>> writes = new ArrayList<>(popped.size());
+        for (Popped pop : popped) {
+            writes.add(readEntry(bucket.ledger, PositionFactory.create(pop.ledgerId, pop.entryId))
+                    .thenCompose(this::stripHeader)
+                    .thenCompose(this::rewriteToBusinessLedger));
+        }
+        return writes;
+    }
+
+    /**
+     * Reads the popped entries through coalesced range reads: consecutive entry ids within the same
+     * delay ledger whose gap is at most {@link #readCoalesceMaxGap} share a single read, and the
+     * holes read along the way are filtered out (never rewritten).
+     */
+    private List<CompletableFuture<Void>> coalescedWrites(DelayBucket bucket, List<Popped> popped) {
+        Map<Long, TreeMap<Long, RangeRead>> plan = planRangeReads(bucket, popped);
+        List<CompletableFuture<Void>> writes = new ArrayList<>(popped.size());
+        for (Popped pop : popped) {
+            // Every popped id is a member of some range; the range start is the floor key of the
+            // id in that ledger's plan.
+            RangeRead range = plan.get(pop.ledgerId()).floorEntry(pop.entryId()).getValue();
+            writes.add(range.future.thenCompose(entries -> {
+                Entry entry = entries.get(pop.entryId());
+                if (entry == null) {
+                    return FutureUtil.<Void>failedFuture(new ManagedLedgerException(
+                            "Delay-storage entry not found: " + pop.ledgerId() + ":"
+                                    + pop.entryId()));
+                }
+                return stripHeader(entry).thenCompose(this::rewriteToBusinessLedger);
+            }));
+        }
+        return writes;
+    }
+
+    private Map<Long, TreeMap<Long, RangeRead>> planRangeReads(DelayBucket bucket,
+            List<Popped> popped) {
+        Map<Long, List<Long>> idsByLedger = new HashMap<>();
+        for (Popped pop : popped) {
+            idsByLedger.computeIfAbsent(pop.ledgerId(), k -> new ArrayList<>()).add(pop.entryId());
+        }
+        Map<Long, TreeMap<Long, RangeRead>> plan = new HashMap<>();
+        for (Map.Entry<Long, List<Long>> ledgerIds : idsByLedger.entrySet()) {
+            long ledgerId = ledgerIds.getKey();
+            // Dedupe defensively: one position is never read twice in one round.
+            List<Long> ids = new ArrayList<>(new HashSet<>(ledgerIds.getValue()));
+            Collections.sort(ids);
+            TreeMap<Long, RangeRead> byStart = new TreeMap<>();
+            int i = 0;
+            while (i < ids.size()) {
+                long start = ids.get(i);
+                long end = start;
+                Set<Long> members = new HashSet<>();
+                members.add(start);
+                int j = i + 1;
+                while (j < ids.size() && ids.get(j) - end <= readCoalesceMaxGap) {
+                    end = ids.get(j);
+                    members.add(end);
+                    j++;
+                }
+                byStart.put(start, new RangeRead(
+                        readRange(bucket.ledger, ledgerId, start, end, members)));
+                i = j;
+            }
+            plan.put(ledgerId, byStart);
+        }
+        return plan;
+    }
+
+    private CompletableFuture<Map<Long, Entry>> readRange(ManagedLedger ledger, long ledgerId,
+            long start, long end, Set<Long> members) {
+        return ledger.readEntriesRange(ledgerId, start, end).thenApply(entries -> {
+            Map<Long, Entry> result = new HashMap<>();
+            long readBytes = 0;
+            long usefulBytes = 0;
+            try {
+                for (Entry entry : entries) {
+                    int length = entry.getDataBuffer().readableBytes();
+                    readBytes += length;
+                    if (members.contains(entry.getEntryId())) {
+                        usefulBytes += length;
+                        result.put(entry.getEntryId(), entry);
+                    } else {
+                        // A hole between two coalesced entries: read only because it sat in the
+                        // range, never due, so drop it.
+                        entry.release();
+                    }
+                }
+                return result;
+            } catch (Throwable t) {
+                result.values().forEach(Entry::release);
+                throw t;
+            } finally {
+                rangeReads.increment();
+                rangeReadBytes.add(readBytes);
+                rangeUsefulBytes.add(usefulBytes);
+            }
+        });
     }
 
     /**
@@ -1373,8 +1485,24 @@ public final class TopicDelayRouter implements AutoCloseable {
         return recoveredBuckets.sum();
     }
 
+    long rangeReads() {
+        return rangeReads.sum();
+    }
+
+    long rangeReadBytes() {
+        return rangeReadBytes.sum();
+    }
+
+    long rangeUsefulBytes() {
+        return rangeUsefulBytes.sum();
+    }
+
     /** One popped index entry within a drain round. */
     private record Popped(long bucketTs, long ledgerId, long entryId) {
+    }
+
+    /** One coalesced range read and the entry-id → entry result it produces. */
+    private record RangeRead(CompletableFuture<Map<Long, Entry>> future) {
     }
 
     /** One delay bucket: its managed ledger plus the time-bucketed bitmap index and watermark. */

@@ -20,6 +20,7 @@ package org.apache.bookkeeper.mledger;
 
 import com.google.common.collect.Range;
 import io.netty.buffer.ByteBuf;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Optional;
@@ -764,6 +765,30 @@ public interface ManagedLedger {
     }
 
     void asyncReadEntry(Position position, AsyncCallbacks.ReadEntryCallback callback, Object ctx);
+
+    /**
+     * Whether {@link #readEntriesRange} is supported by this implementation. Callers must probe this
+     * before using the range read, so that implementations that do not support it (mocks, shadow
+     * ledgers) keep working.
+     */
+    default boolean supportsReadEntriesRange() {
+        return false;
+    }
+
+    /**
+     * Reads all entries in {@code [firstEntryId, lastEntryId]} of the given ledger in a single
+     * storage round trip. The entries are returned in ascending entry-id order; entries that do not
+     * exist in the range (e.g. already trimmed) are omitted. This is a read-only operation meant for
+     * an internal coalesced batch read: implementations must not create cursors, advance
+     * mark-delete, or otherwise mutate durable state.
+     *
+     * @return the entries in the range; releases each {@link Entry} once the caller is done with it
+     */
+    default CompletableFuture<List<Entry>> readEntriesRange(long ledgerId,
+            long firstEntryId, long lastEntryId) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException(
+                "Range reads are not supported by " + getClass().getSimpleName()));
+    }
 
     /**
      * Get all the managed ledgers.

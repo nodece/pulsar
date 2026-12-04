@@ -86,6 +86,7 @@ import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.BookKeeper.DigestType;
 import org.apache.bookkeeper.client.BookKeeperClientConfigAccessor;
 import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.client.api.LedgerEntry;
 import org.apache.bookkeeper.client.api.LedgerMetadata;
 import org.apache.bookkeeper.client.api.ReadHandle;
@@ -3363,6 +3364,33 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     @Override
     public void asyncReadEntry(Position position, ReadEntryCallback callback, Object ctx) {
         asyncReadEntry(position, EntryCache.DEFAULT_EXPECTED_READ_COUNT, callback, ctx);
+    }
+
+    @Override
+    public boolean supportsReadEntriesRange() {
+        return true;
+    }
+
+    /**
+     * Reads {@code [firstEntryId, lastEntryId]} in one storage round trip through the managed read
+     * handle cache. This only reads: it never opens a cursor or touches durable state.
+     */
+    @Override
+    public CompletableFuture<List<Entry>> readEntriesRange(long ledgerId, long firstEntryId,
+            long lastEntryId) {
+        if (firstEntryId < 0 || lastEntryId < firstEntryId) {
+            return CompletableFuture.completedFuture(Collections.emptyList());
+        }
+        return getLedgerHandle(ledgerId).thenCompose(handle ->
+                handle.readAsync(firstEntryId, lastEntryId).thenApply(entries -> {
+                    try (LedgerEntries ledgerEntries = entries) {
+                        List<Entry> result = new ArrayList<>();
+                        for (LedgerEntry ledgerEntry : ledgerEntries) {
+                            result.add(EntryImpl.create(ledgerEntry, EntryImpl.NO_EXPECTED_READ_COUNT));
+                        }
+                        return result;
+                    }
+                }));
     }
 
     /**

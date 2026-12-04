@@ -277,6 +277,35 @@ public class TopicDelayRouterTest {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // Coalesced reads
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    public void coalescesGappedReadsAndSkipsHoles() throws Exception {
+        // A router whose timer never fires: the round is driven explicitly, so the three appends
+        // are all durable and indexed before the drain starts.
+        ScheduledExecutorService silent = mock(ScheduledExecutorService.class);
+        TopicDelayRouter local = newRouter(silent);
+        long now = System.currentTimeMillis();
+        CompletableFuture<long[]> first = local.append(now - 1000, payload("due-a"));
+        CompletableFuture<long[]> middle = local.append(now + 60_000, payload("future"));
+        CompletableFuture<long[]> last = local.append(now - 900, payload("due-b"));
+        CompletableFuture.allOf(first, middle, last).get(5, TimeUnit.SECONDS);
+
+        local.rewriteDue().get(5, TimeUnit.SECONDS);
+
+        // Entry ids 0 and 2 are due and share one range read across the far-future hole (id 1);
+        // the hole is read but never rewritten.
+        assertThat(local.rangeReads()).isEqualTo(1);
+        assertThat(local.rangeReadBytes()).isGreaterThan(local.rangeUsefulBytes());
+        assertThat(businessEntries).hasSize(2);
+        assertThat(businessEntries)
+                .extracting(body -> payloadOf(Unpooled.wrappedBuffer(body)))
+                .containsExactly("due-a", "due-b");
+        local.close();
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Recovery
     // ---------------------------------------------------------------------------------------------
 
@@ -389,12 +418,16 @@ public class TopicDelayRouterTest {
     // ---------------------------------------------------------------------------------------------
 
     private TopicDelayRouter newRouter() {
+        return newRouter(executor);
+    }
+
+    private TopicDelayRouter newRouter(ScheduledExecutorService routerExecutor) {
         BookKeeper bookKeeper = mockBookKeeper();
         PulsarService pulsar = mock(PulsarService.class);
         when(pulsar.getDefaultManagedLedgerFactory()).thenReturn(factory);
         when(pulsar.getBookKeeperClient()).thenReturn(bookKeeper);
         when(pulsar.getConfig()).thenReturn(serviceConfig());
-        when(pulsar.getExecutor()).thenReturn(executor);
+        when(pulsar.getExecutor()).thenReturn(routerExecutor);
         PersistentTopic topic = mock(PersistentTopic.class);
         when(topic.getName()).thenReturn(TOPIC_NAME);
         when(topic.getManagedLedger()).thenReturn(businessLedger);
@@ -504,6 +537,17 @@ public class TopicDelayRouterTest {
             return ledgers;
         }).when(ledger).getLedgersInfo();
         when(ledger.getProperties()).thenReturn(properties);
+        when(ledger.supportsReadEntriesRange()).thenReturn(true);
+        when(ledger.readEntriesRange(anyLong(), anyLong(), anyLong())).thenAnswer(inv -> {
+            long readLedgerId = inv.getArgument(0);
+            long from = inv.getArgument(1);
+            long to = inv.getArgument(2);
+            List<Entry> entries = new ArrayList<>();
+            for (long entryId = from; entryId <= to && entryId < store.size(); entryId++) {
+                entries.add(fakeMlEntry(readLedgerId, entryId, store.get((int) entryId)));
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
         doAnswer(inv -> {
             String key = inv.getArgument(0);
             String value = inv.getArgument(1);
