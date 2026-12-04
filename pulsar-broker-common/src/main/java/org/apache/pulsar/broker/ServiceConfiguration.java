@@ -468,6 +468,13 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int delayedDeliveryWriteRoutingReadCoalesceMaxGap = 8;
 
     @FieldContext(category = "delayedDelivery",
+            doc = "How long before the earliest due delay-routing key to warm the read-ahead cache,"
+                    + " in milliseconds. The prefetched entries are read but not popped; the drain"
+                    + " still owns the authoritative pop. Set to 0 to disable prefetching"
+                    + " (experimental).")
+    private long delayedDeliveryWriteRoutingPrefetchLeadMillis = 300;
+
+    @FieldContext(category = "delayedDelivery",
             doc = "How often the delay-routing delay-domain producer sequence state is flushed to"
                     + " the checkpoint ledger, in milliseconds (experimental).")
     private long delayedDeliveryWriteRoutingCheckpointIntervalMillis = 1000;

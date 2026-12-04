@@ -90,6 +90,8 @@ public class TopicDelayRouterTest {
     private final Map<String, List<byte[]>> mlStore = new ConcurrentHashMap<>();
     /** name → properties, standing in for the managed-ledger metadata. */
     private final Map<String, Map<String, String>> mlProperties = new ConcurrentHashMap<>();
+    /** name → the managed-ledger double the factory handed out (to reconfigure per test). */
+    private final Map<String, ManagedLedger> ledgerMocks = new ConcurrentHashMap<>();
     private final List<String> deletedLedgers = new CopyOnWriteArrayList<>();
     private final AtomicLong ledgerIds = new AtomicLong();
 
@@ -113,6 +115,7 @@ public class TopicDelayRouterTest {
         // TestNG runs all methods on one instance: reset the fake stores per method.
         mlStore.clear();
         mlProperties.clear();
+        ledgerMocks.clear();
         deletedLedgers.clear();
         ledgerIds.set(0);
         checkpointStore.clear();
@@ -130,7 +133,9 @@ public class TopicDelayRouterTest {
             AsyncCallbacks.OpenLedgerCallback cb = inv.getArgument(2);
             mlStore.computeIfAbsent(name, k -> new CopyOnWriteArrayList<>());
             mlProperties.computeIfAbsent(name, k -> new ConcurrentHashMap<>());
-            cb.openLedgerComplete(fakeLedger(name), null);
+            ManagedLedger ledger = fakeLedger(name);
+            ledgerMocks.put(name, ledger);
+            cb.openLedgerComplete(ledger, null);
             return null;
         }).when(factory).asyncOpen(any(), any(ManagedLedgerConfig.class),
                 any(AsyncCallbacks.OpenLedgerCallback.class), any(), any());
@@ -343,6 +348,54 @@ public class TopicDelayRouterTest {
         assertThat(metrics.get(TopicDelayRouter.METRIC_READ_AMPLIFICATION).value)
                 .isGreaterThan(1.0);
         local.close();
+    }
+
+    @Test
+    public void readAheadCachesTheDueBodies() {
+        // A key-aligned due time keeps the prefetch lead wake and the due wake distinct, with a
+        // single prefetch attempt (no 512ms round-up slip past the lead).
+        long deliverAt = TopicDelayRouter.roundUp(System.currentTimeMillis() + 1500);
+        router.append(deliverAt, payload("ahead"));
+
+        ArgumentCaptor<ByteBuf> body = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(10000)).asyncAddEntry(body.capture(), any(), any());
+        assertThat(payloadOf(body.getValue())).isEqualTo("ahead");
+        // The drain found the body in the read-ahead cache: it issued no range read of its own,
+        // and the prefetch read is excluded from the drain's read-amplification metrics.
+        assertThat(router.rangeReads()).isZero();
+        assertThat(router.rewrittenEntries()).isEqualTo(1);
+    }
+
+    @Test
+    public void readAheadFailureFallsBackToAnOrdinaryDrainRead() throws Exception {
+        long deliverAt = TopicDelayRouter.roundUp(System.currentTimeMillis() + 1500);
+        router.append(deliverAt, payload("fallback")).get(5, TimeUnit.SECONDS);
+        // Wait for the bucket ledger to be opened, then make the first range read (the prefetch,
+        // which fires before the due time) never complete; the drain must read on its own.
+        Awaitility.await().atMost(2, TimeUnit.SECONDS)
+                .until(() -> ledgerMocks.containsKey(bucketName(1)));
+        ManagedLedger bucketLedger = ledgerMocks.get(bucketName(1));
+        AtomicLong calls = new AtomicLong();
+        doAnswer(inv -> {
+            if (calls.getAndIncrement() == 0) {
+                return new CompletableFuture<List<Entry>>(); // the prefetch never lands
+            }
+            long ledgerId = inv.getArgument(0);
+            long from = inv.getArgument(1);
+            long to = inv.getArgument(2);
+            List<Entry> entries = new ArrayList<>();
+            List<byte[]> store = mlStore.get(bucketName(1));
+            for (long id = from; id <= to && id < store.size(); id++) {
+                entries.add(fakeMlEntry(ledgerId, id, store.get((int) id)));
+            }
+            return CompletableFuture.completedFuture(entries);
+        }).when(bucketLedger).readEntriesRange(anyLong(), anyLong(), anyLong());
+
+        ArgumentCaptor<ByteBuf> body = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(10000)).asyncAddEntry(body.capture(), any(), any());
+        assertThat(payloadOf(body.getValue())).isEqualTo("fallback");
+        // The drain read for itself and was counted; a missed prefetch only costs that read.
+        assertThat(router.rangeReads()).isEqualTo(1);
     }
 
     @Test

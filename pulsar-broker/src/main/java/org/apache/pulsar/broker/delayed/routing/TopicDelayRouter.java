@@ -120,6 +120,12 @@ public final class TopicDelayRouter implements AutoCloseable {
     /** Upper bound of entries popped per bucket in one drain round. */
     static final int DRAIN_MAX_BATCH = 1000;
 
+    /**
+     * Soft cap on the bodies the read-ahead cache retains. A key whose bodies exceed it is read
+     * but not cached (the drain reads it as usual), bounding the cache to roughly one drain batch.
+     */
+    static final long PREFETCH_MAX_BYTES = 4L * 1024 * 1024;
+
     private final PersistentTopic topic;
     private final ManagedLedger businessLedger;
     private final ManagedLedgerFactory mlFactory;
@@ -133,6 +139,12 @@ public final class TopicDelayRouter implements AutoCloseable {
 
     /** Maximum entry-id gap coalesced into one range read during a drain. */
     private final int readCoalesceMaxGap;
+
+    /** How far before the earliest due key to warm the read-ahead cache; <= 0 disables it. */
+    private final long prefetchLeadMillis;
+
+    /** The shared wheel's granularity, used as the minimum prefetch lead (it cannot wake finer). */
+    private final long hostTickMillis;
 
     /** Interval of the delay-domain producer-sequence flush (aligned with the checkpoint cadence). */
     private final long checkpointIntervalMillis;
@@ -242,8 +254,20 @@ public final class TopicDelayRouter implements AutoCloseable {
     /** Marker that prefixes a dedup record in the checkpoint ledger (watermarks stay 16 raw bytes). */
     private static final byte DEDUP_RECORD_MARKER = (byte) 0xFF;
 
+    /**
+     * Read-ahead cache: entries of the earliest due key read before the drain pops them. Guarded
+     * by {@link #prefetchLock}; the drain moves entries out of the cache when it pops them.
+     */
+    private final Object prefetchLock = new Object();
+    private final Map<Long, Map<Long, Entry>> prefetched = new HashMap<>(); // Guarded by prefetchLock
+    private CompletableFuture<Void> prefetchInFlight;                       // Guarded by prefetchLock
+    private long prefetchTarget = Long.MAX_VALUE;                           // Guarded by prefetchLock
+    private long prefetchGeneration;                                        // Guarded by prefetchLock
+
     private final Timer hostTimer;
     private final Object timerLock = new Object();
+    /** Whether the armed timer is the prefetch lead wake rather than the due wake. */
+    private boolean armedIsPrefetchWake;           // Guarded by timerLock
     private Timeout armedTimer;                    // Guarded by timerLock
     private long currentTarget = Long.MAX_VALUE;   // Guarded by timerLock
     private long lastFireAt;                       // Guarded by timerLock
@@ -314,6 +338,8 @@ public final class TopicDelayRouter implements AutoCloseable {
         this.bucketMaxAgeMillis = positiveOr(config.getDelayedDeliveryWriteRoutingBucketMaxAgeMillis(),
                 300_000);
         this.readCoalesceMaxGap = positiveOr(config.getDelayedDeliveryWriteRoutingReadCoalesceMaxGap(), 8);
+        this.prefetchLeadMillis = Math.max(0, config.getDelayedDeliveryWriteRoutingPrefetchLeadMillis());
+        this.hostTickMillis = Math.max(1, config.getDelayedDeliveryTickTimeMillis());
         this.checkpointIntervalMillis =
                 positiveOr(config.getDelayedDeliveryWriteRoutingCheckpointIntervalMillis(), 1000L);
         this.compactionMinAliveRatio =
@@ -639,14 +665,24 @@ public final class TopicDelayRouter implements AutoCloseable {
             }
             long now = System.currentTimeMillis();
             long dueDelay = Math.max(0, target - now);
+            // Wake one lead (at least one wheel tick, the wheel cannot fire finer) before due to
+            // warm the read-ahead cache, then re-arm for the due time itself.
+            long lead = prefetchLeadMillis > 0
+                    ? Math.max(prefetchLeadMillis, hostTickMillis) : Long.MAX_VALUE;
+            long prefetchDelay = target - now - lead;
+            // Lead strictly in the future: a zero/negative lead means the key is already at (or
+            // past) the prefetch horizon, so go straight to the due wake (no immediate re-arm).
+            boolean prefetchWake = prefetchDelay > 0 && prefetchDelay < dueDelay;
+            long wait = prefetchWake ? prefetchDelay : dueDelay;
             long tickFloor = Math.max(0, lastFireAt + tickTimeMillis - now);
             currentTarget = target;
+            armedIsPrefetchWake = prefetchWake;
             long generation = ++timerGeneration;
             try {
                 // The wheel is shared broker-wide and fires on its own thread, so a long-delay
                 // deadline no longer parks a task on the broker executor queue.
                 armedTimer = hostTimer.newTimeout(timeout -> onTimer(generation),
-                        Math.max(dueDelay, tickFloor), TimeUnit.MILLISECONDS);
+                        Math.max(wait, tickFloor), TimeUnit.MILLISECONDS);
             } catch (IllegalStateException ex) {
                 // The broker stopped the shared wheel during shutdown; stop re-arming.
                 armedTimer = null;
@@ -655,13 +691,24 @@ public final class TopicDelayRouter implements AutoCloseable {
     }
 
     private void onTimer(long generation) {
+        boolean prefetchWake;
+        long target;
+        long now = System.currentTimeMillis();
         synchronized (timerLock) {
             if (closed.get() || generation != timerGeneration) {
                 return;
             }
             armedTimer = null;
+            prefetchWake = armedIsPrefetchWake;
+            target = currentTarget;
             currentTarget = Long.MAX_VALUE;
-            lastFireAt = System.currentTimeMillis();
+            lastFireAt = now;
+        }
+        if (prefetchWake) {
+            maybePrefetch(target, now);
+            // The cache is best-effort; re-arm for the real due time either way.
+            updateTimer();
+            return;
         }
         runDrain();
     }
@@ -1058,6 +1105,8 @@ public final class TopicDelayRouter implements AutoCloseable {
         }
 
         if (popped.isEmpty()) {
+            // Nothing due: the read-ahead cache is either stale or belongs to a later wake.
+            clearPrefetch();
             // A cold bucket that finished loading with nothing left (its watermark already
             // covered every entry) must be reclaimed now, not wait for the next tick.
             maybeReclaim(bucket);
@@ -1071,6 +1120,9 @@ public final class TopicDelayRouter implements AutoCloseable {
         return CompletableFuture.allOf(writes.toArray(new CompletableFuture[0]))
                 .handle((__, ex) -> null) // failures handled per-entry below
                 .thenCompose(__ -> {
+                    // The round is over: whatever the drain did not consume (and whatever a
+                    // late prefetch added) is stale from here on.
+                    clearPrefetch();
                     // Entries whose write failed (or that sit beyond the first failure, which the
                     // allOf hides) re-enter the index: the watermark freezes at the contiguous
                     // successful prefix and the tail is retried (bounded duplicates).
@@ -1126,8 +1178,12 @@ public final class TopicDelayRouter implements AutoCloseable {
     private List<CompletableFuture<Void>> perEntryWrites(DelayBucket bucket, List<Popped> popped) {
         List<CompletableFuture<Void>> writes = new ArrayList<>(popped.size());
         for (Popped pop : popped) {
-            writes.add(readEntry(bucket.ledger, PositionFactory.create(pop.ledgerId, pop.entryId))
-                    .thenCompose(entry -> rewriteEntry(bucket, entry)));
+            Entry cached = takePrefetched(pop.ledgerId(), pop.entryId());
+            CompletableFuture<Void> write = cached != null
+                    ? rewriteEntry(bucket, cached)
+                    : readEntry(bucket.ledger, PositionFactory.create(pop.ledgerId, pop.entryId()))
+                            .thenCompose(entry -> rewriteEntry(bucket, entry));
+            writes.add(write);
         }
         return writes;
     }
@@ -1157,10 +1213,27 @@ public final class TopicDelayRouter implements AutoCloseable {
      * holes read along the way are filtered out (never rewritten).
      */
     private List<CompletableFuture<Void>> coalescedWrites(DelayBucket bucket, List<Popped> popped) {
-        Map<Long, TreeMap<Long, RangeRead>> plan = planRangeReads(bucket, popped);
+        // Move the prefetched entries for these positions out of the read-ahead cache; the rest
+        // are read through the coalesced ranges as usual.
+        Map<Popped, Entry> cached = new HashMap<>();
+        List<Popped> misses = new ArrayList<>(popped.size());
+        for (Popped pop : popped) {
+            Entry entry = takePrefetched(pop.ledgerId(), pop.entryId());
+            if (entry != null) {
+                cached.put(pop, entry);
+            } else {
+                misses.add(pop);
+            }
+        }
+        Map<Long, TreeMap<Long, RangeRead>> plan = planRangeReads(bucket, misses, true);
         List<CompletableFuture<Void>> writes = new ArrayList<>(popped.size());
         for (Popped pop : popped) {
-            // Every popped id is a member of some range; the range start is the floor key of the
+            Entry cachedEntry = cached.get(pop);
+            if (cachedEntry != null) {
+                writes.add(rewriteEntry(bucket, cachedEntry));
+                continue;
+            }
+            // Every missed id is a member of some range; the range start is the floor key of the
             // id in that ledger's plan.
             RangeRead range = plan.get(pop.ledgerId()).floorEntry(pop.entryId()).getValue();
             writes.add(range.future.thenCompose(entries -> {
@@ -1178,6 +1251,11 @@ public final class TopicDelayRouter implements AutoCloseable {
 
     private Map<Long, TreeMap<Long, RangeRead>> planRangeReads(DelayBucket bucket,
             List<Popped> popped) {
+        return planRangeReads(bucket, popped, true);
+    }
+
+    private Map<Long, TreeMap<Long, RangeRead>> planRangeReads(DelayBucket bucket,
+            List<Popped> popped, boolean countMetrics) {
         Map<Long, List<Long>> idsByLedger = new HashMap<>();
         for (Popped pop : popped) {
             idsByLedger.computeIfAbsent(pop.ledgerId(), k -> new ArrayList<>()).add(pop.entryId());
@@ -1202,7 +1280,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                     j++;
                 }
                 byStart.put(start, new RangeRead(
-                        readRange(bucket.ledger, ledgerId, start, end, members)));
+                        readRange(bucket.ledger, ledgerId, start, end, members, countMetrics)));
                 i = j;
             }
             plan.put(ledgerId, byStart);
@@ -1211,7 +1289,7 @@ public final class TopicDelayRouter implements AutoCloseable {
     }
 
     private CompletableFuture<Map<Long, Entry>> readRange(ManagedLedger ledger, long ledgerId,
-            long start, long end, Set<Long> members) {
+            long start, long end, Set<Long> members, boolean countMetrics) {
         return ledger.readEntriesRange(ledgerId, start, end).thenApply(entries -> {
             Map<Long, Entry> result = new HashMap<>();
             long readBytes = 0;
@@ -1236,12 +1314,196 @@ public final class TopicDelayRouter implements AutoCloseable {
                 result.values().forEach(Entry::release);
                 throw t;
             } finally {
-                rangeReads.increment();
-                rangeReadBytes.add(readBytes);
-                rangeUsefulBytes.add(usefulBytes);
-                rangeUsefulEntries.add(usefulEntries);
+                // Prefetch reads are speculative overhead and must not distort the drain's
+                // read-amplification metrics.
+                if (countMetrics) {
+                    rangeReads.increment();
+                    rangeReadBytes.add(readBytes);
+                    rangeUsefulBytes.add(usefulBytes);
+                    rangeUsefulEntries.add(usefulEntries);
+                }
             }
         });
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Read-ahead cache (prefetches bodies of the next due key; the drain still pops)
+    // --------------------------------------------------------------------------------------------
+
+    /**
+     * Reads the bodies of the earliest due key so the drain finds them in memory. Best-effort: any
+     * failure, a stale target, or a completed drain discards the cache. Entries are only moved out
+     * when the drain pops the matching position (prefetch never pops), so a missed deadline costs
+     * an ordinary read.
+     */
+    private void maybePrefetch(long target, long now) {
+        long lead = Math.max(prefetchLeadMillis, hostTickMillis);
+        if (prefetchLeadMillis <= 0 || target == Long.MAX_VALUE || target - now > lead) {
+            return;
+        }
+        // Index keys are 512ms-rounded, while nextDeliverAt can hold the raw deliverAt.
+        long key = roundUp(target);
+        if (key == Long.MAX_VALUE) {
+            return;
+        }
+        DelayBucket bucket = earliestBucketForKey(key);
+        if (bucket == null || !bucket.ledger.supportsReadEntriesRange()) {
+            return;
+        }
+        List<Popped> keyEntries = snapshotKeyEntries(bucket, key);
+        if (keyEntries.isEmpty()) {
+            return;
+        }
+        CompletableFuture<Void> marker = new CompletableFuture<>();
+        long generation;
+        synchronized (prefetchLock) {
+            if (prefetchInFlight != null) {
+                if (key >= prefetchTarget) {
+                    // An in-flight prefetch already targets an earlier or the same key.
+                    return;
+                }
+                // The target moved earlier: discard the stale in-flight result when it lands.
+                prefetchGeneration++;
+            } else if (!prefetched.isEmpty() && key == prefetchTarget) {
+                return;
+            }
+            releaseEntries(prefetched);
+            prefetched.clear();
+            prefetchTarget = key;
+            generation = ++prefetchGeneration;
+            prefetchInFlight = marker;
+        }
+        Map<Long, TreeMap<Long, RangeRead>> plan;
+        try {
+            plan = planRangeReads(bucket, keyEntries, false);
+        } catch (Throwable t) {
+            // A synchronous read submission failure never reaches the completion below; clear
+            // the single-flight marker so a later lead wake can try again.
+            log.debug().attr("topic", topic.getName()).exceptionMessage(t)
+                    .log("Failed to start a delay read-ahead");
+            synchronized (prefetchLock) {
+                if (prefetchInFlight == marker) {
+                    prefetchInFlight = null;
+                }
+                prefetchGeneration++;
+            }
+            return;
+        }
+        List<CompletableFuture<Map<Long, Entry>>> reads = new ArrayList<>();
+        for (TreeMap<Long, RangeRead> byStart : plan.values()) {
+            for (RangeRead range : byStart.values()) {
+                reads.add(range.future);
+            }
+        }
+        CompletableFuture.allOf(reads.toArray(new CompletableFuture[0]))
+                .whenComplete((__, ex) -> completePrefetch(generation, marker, plan, ex));
+    }
+
+    private DelayBucket earliestBucketForKey(long key) {
+        DelayBucket found = null;
+        for (DelayBucket bucket : buckets.values()) {
+            if (!bucket.indexLoaded || bucket.compacting || bucket.evictionPending
+                    || bucket.firstBucketTs() != key) {
+                continue;
+            }
+            if (found == null || bucket.seq < found.seq) {
+                found = bucket;
+            }
+        }
+        return found;
+    }
+
+    /** Snapshots up to {@link #DRAIN_MAX_BATCH} index positions of one key without popping them. */
+    private List<Popped> snapshotKeyEntries(DelayBucket bucket, long key) {
+        List<Popped> entries = new ArrayList<>();
+        synchronized (bucket) {
+            if (!bucket.indexLoaded || bucket.compacting || bucket.evictionPending) {
+                return entries;
+            }
+            Long2ObjectRBTreeMap<LongBitmap> byLedger = bucket.index.get(key);
+            if (byLedger == null) {
+                return entries;
+            }
+            for (var ledgerEntry : byLedger.long2ObjectEntrySet()) {
+                long ledgerId = ledgerEntry.getLongKey();
+                ledgerEntry.getValue().forEachLong(entryId -> {
+                    if (entries.size() < DRAIN_MAX_BATCH) {
+                        entries.add(new Popped(key, ledgerId, entryId));
+                    }
+                });
+                if (entries.size() >= DRAIN_MAX_BATCH) {
+                    break;
+                }
+            }
+        }
+        return entries;
+    }
+
+    private void completePrefetch(long generation, CompletableFuture<Void> marker,
+            Map<Long, TreeMap<Long, RangeRead>> plan, Throwable ex) {
+        Map<Long, Map<Long, Entry>> collected = new HashMap<>();
+        long bytes = 0;
+        // Collect the ranges that did succeed even when a sibling failed (and release them below).
+        for (var byLedger : plan.entrySet()) {
+            for (RangeRead range : byLedger.getValue().values()) {
+                Map<Long, Entry> entries = range.future.getNow(null);
+                if (entries != null) {
+                    for (Entry entry : entries.values()) {
+                        bytes += entry.getDataBuffer().readableBytes();
+                    }
+                    collected.computeIfAbsent(byLedger.getKey(), k -> new HashMap<>())
+                            .putAll(entries);
+                }
+            }
+        }
+        synchronized (prefetchLock) {
+            if (prefetchInFlight == marker) {
+                prefetchInFlight = null;
+            }
+            if (ex != null || generation != prefetchGeneration || closed.get()
+                    || bytes > PREFETCH_MAX_BYTES) {
+                // A failure, a stale target, or a key too large to keep resident: best-effort
+                // prefetch, so drop what was read and let the drain read it itself.
+                releaseEntries(collected);
+                return;
+            }
+            for (var byLedger : collected.entrySet()) {
+                prefetched.computeIfAbsent(byLedger.getKey(), k -> new HashMap<>())
+                        .putAll(byLedger.getValue());
+            }
+        }
+    }
+
+    /** Moves one prefetched entry out of the cache, transferring its ownership to the drain. */
+    private Entry takePrefetched(long ledgerId, long entryId) {
+        synchronized (prefetchLock) {
+            Map<Long, Entry> byId = prefetched.get(ledgerId);
+            if (byId == null) {
+                return null;
+            }
+            Entry entry = byId.remove(entryId);
+            if (byId.isEmpty()) {
+                prefetched.remove(ledgerId);
+            }
+            return entry;
+        }
+    }
+
+    /** Releases the read-ahead cache and invalidates any in-flight prefetch. */
+    private void clearPrefetch() {
+        synchronized (prefetchLock) {
+            releaseEntries(prefetched);
+            prefetched.clear();
+            prefetchGeneration++;
+        }
+    }
+
+    private static void releaseEntries(Map<Long, Map<Long, Entry>> entries) {
+        for (Map<Long, Entry> byId : entries.values()) {
+            for (Entry entry : byId.values()) {
+                entry.release();
+            }
+        }
     }
 
     /**
@@ -2119,6 +2381,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             closed.set(true);
             cancelTimerLocked();
         }
+        clearPrefetch();
         closeCheckpointHandle();
         closeRecoveredBuckets();
     }
@@ -2136,6 +2399,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             cancelTimerLocked();
             round = currentRound;
         }
+        clearPrefetch();
         CompletableFuture<Void> waited = round.handle((__, ___) -> null);
         if (timeoutMillis > 0) {
             waited = waited.orTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
@@ -2210,6 +2474,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             compactionInFlight = false;
             compactionTarget = null;
         }
+        clearPrefetch();
         buckets.clear();
         activeSeq = -1;
         nextBucketSeq.set(0);
@@ -2249,6 +2514,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             compactionInFlight = false;
             compactionTarget = null;
         }
+        clearPrefetch();
         buckets.clear();
         for (long seq : seqs) {
             deleteBucketStorage(seq);
