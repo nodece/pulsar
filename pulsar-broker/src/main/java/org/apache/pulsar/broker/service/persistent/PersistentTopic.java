@@ -3618,6 +3618,16 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     stats.bytesOutInternalCounter += subStats.bytesOutCounter;
                 }
             }
+            TopicDelayRouter router = delayRouter;
+            if (router != null) {
+                router.genTopicMetricMap().forEach((key, metric) -> {
+                    TopicMetricBean bean =
+                            stats.bucketDelayedIndexStats.computeIfAbsent(key, __ -> new TopicMetricBean());
+                    bean.name = metric.name;
+                    bean.labelsAndValues = metric.labelsAndValues;
+                    bean.value = metric.value;
+                });
+            }
             if (getStatsOptions.isGetEarliestTimeInBacklog() && stats.backlogSize != 0) {
                 CompletableFuture<TopicStatsImpl> finalRes = ledger.getEarliestMessagePublishTimeInBacklog()
                     .thenApply((earliestTime) -> {

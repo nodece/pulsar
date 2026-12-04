@@ -57,11 +57,13 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.util.StatsBuckets;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.stats.TopicMetricBean;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.LongBitmap;
@@ -233,6 +235,37 @@ public final class TopicDelayRouter implements AutoCloseable {
     private final LongAdder rangeReadBytes = new LongAdder();
     /** Of {@link #rangeReadBytes}, the bytes of entries actually due and rewritten. */
     private final LongAdder rangeUsefulBytes = new LongAdder();
+    /** Due entries read through range reads (the coalesced path only). */
+    private final LongAdder rangeUsefulEntries = new LongAdder();
+    /** Bytes appended to the delay storage (framed: 8-byte deliverAt + headers and payload). */
+    private final LongAdder routedBytes = new LongAdder();
+    /** Bytes written back to the business ledger. */
+    private final LongAdder rewrittenBytes = new LongAdder();
+    /** Long-tail compaction events (phase P4). */
+    private final LongAdder compactionEvents = new LongAdder();
+
+    /** Delivery-lag histogram boundaries in milliseconds (rewrite time minus deliverAt). */
+    static final long[] DELIVERY_LAG_BOUNDARIES = new long[]{50, 100, 500, 1_000, 5_000, 30_000, 60_000};
+    private final StatsBuckets deliveryLagMs = new StatsBuckets(DELIVERY_LAG_BOUNDARIES);
+    /** Guards {@link StatsBuckets#snapshot()}, which is not safe against concurrent snapshots. */
+    private final Object statsLock = new Object();
+
+    // Metric names: intentionally topic-level and independent of the metric backend.
+    static final String METRIC_ROUTE_IN_TOTAL = "pulsar_delay_route_in_total";
+    static final String METRIC_ROUTE_IN_BYTES_TOTAL = "pulsar_delay_route_in_bytes_total";
+    static final String METRIC_ROUTE_DRAIN_TOTAL = "pulsar_delay_route_drain_total";
+    static final String METRIC_ROUTE_DRAIN_BYTES_TOTAL = "pulsar_delay_route_drain_bytes_total";
+    static final String METRIC_WRITE_AMPLIFICATION = "pulsar_delay_write_amplification";
+    static final String METRIC_DELIVERY_LAG_MS = "pulsar_delay_delivery_lag_ms";
+    static final String METRIC_READ_COALESCE_RATIO = "pulsar_delay_read_coalesce_ratio";
+    static final String METRIC_READ_AMPLIFICATION = "pulsar_delay_read_amplification";
+    static final String METRIC_ACTIVE_LEDGERS = "pulsar_delay_active_ledgers_total";
+    static final String METRIC_IN_MEMORY_INDEX_ENTRIES = "pulsar_delay_in_memory_index_entries";
+    static final String METRIC_BUCKET_ACTIVE = "pulsar_delay_bucket_active";
+    static final String METRIC_BUCKET_SEALED = "pulsar_delay_bucket_sealed";
+    static final String METRIC_BUCKET_COLD = "pulsar_delay_bucket_cold";
+    static final String METRIC_WATERMARK_STALL_AGE_MS = "pulsar_delay_watermark_stall_age_ms";
+    static final String METRIC_COMPACTION_EVENTS = "pulsar_delay_compaction_events_total";
 
     public TopicDelayRouter(PersistentTopic topic, PulsarService pulsar) {
         this.topic = topic;
@@ -679,6 +712,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                     .thenApply(position -> {
                         bucket.addIndex(deliverAt, position.getLedgerId(), position.getEntryId());
                         pendingDelayedBytes.addAndGet(framed.readableBytes());
+                        routedBytes.add(framed.readableBytes());
                         return position;
                     })
                     .whenComplete((position, ex) -> {
@@ -914,6 +948,9 @@ public final class TopicDelayRouter implements AutoCloseable {
                         advanced = bucket.index.isEmpty() || bucket.index.firstLongKey() > candidate;
                         if (advanced) {
                             bucket.drainedThroughBucketTs = candidate;
+                            bucket.stalledSince = -1;
+                        } else if (bucket.stalledSince < 0) {
+                            bucket.stalledSince = System.currentTimeMillis();
                         }
                     }
                     // The rewritten entries are visible to the dispatchers only once the read
@@ -950,9 +987,16 @@ public final class TopicDelayRouter implements AutoCloseable {
      */
     private CompletableFuture<Void> rewriteEntry(Entry entry) {
         // Captured before stripHeader releases the entry.
-        int length = entry.getDataBuffer().readableBytes();
+        ByteBuf data = entry.getDataBuffer();
+        int length = data.readableBytes();
+        long deliverAt = length >= Long.BYTES ? data.getLong(data.readerIndex()) : 0;
         return stripHeader(entry).thenCompose(this::rewriteToBusinessLedger)
-                .thenRun(() -> pendingDelayedBytes.addAndGet(-length));
+                .thenRun(() -> {
+                    pendingDelayedBytes.addAndGet(-length);
+                    if (deliverAt > 0) {
+                        deliveryLagMs.addValue(Math.max(0, System.currentTimeMillis() - deliverAt));
+                    }
+                });
     }
 
     /**
@@ -1020,12 +1064,14 @@ public final class TopicDelayRouter implements AutoCloseable {
             Map<Long, Entry> result = new HashMap<>();
             long readBytes = 0;
             long usefulBytes = 0;
+            long usefulEntries = 0;
             try {
                 for (Entry entry : entries) {
                     int length = entry.getDataBuffer().readableBytes();
                     readBytes += length;
                     if (members.contains(entry.getEntryId())) {
                         usefulBytes += length;
+                        usefulEntries++;
                         result.put(entry.getEntryId(), entry);
                     } else {
                         // A hole between two coalesced entries: read only because it sat in the
@@ -1041,6 +1087,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                 rangeReads.increment();
                 rangeReadBytes.add(readBytes);
                 rangeUsefulBytes.add(usefulBytes);
+                rangeUsefulEntries.add(usefulEntries);
             }
         });
     }
@@ -1065,10 +1112,12 @@ public final class TopicDelayRouter implements AutoCloseable {
         if (body == null) { // corrupt entry skipped by stripHeader
             return CompletableFuture.completedFuture(null);
         }
+        int length = body.readableBytes();
         CompletableFuture<Void> future = new CompletableFuture<>();
         businessLedger.asyncAddEntry(body.duplicate(), new AsyncCallbacks.AddEntryCallback() {
             @Override
             public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                rewrittenBytes.add(length);
                 future.complete(null);
             }
 
@@ -1767,6 +1816,90 @@ public final class TopicDelayRouter implements AutoCloseable {
         return Math.max(0, pendingDelayedBytes.get());
     }
 
+    /**
+     * Snapshot of the delay-routing metrics, keyed like the bucket delayed-index stats
+     * ({@link TopicMetricBean} maps) so the existing topic and namespace Prometheus aggregators
+     * export them unchanged. Counters are cumulative; ratios are gauges reported as 0 until
+     * there is traffic to divide by.
+     */
+    public Map<String, TopicMetricBean> genTopicMetricMap() {
+        long now = System.currentTimeMillis();
+        long activeBuckets = 0;
+        long sealedBuckets = 0;
+        long indexEntries = 0;
+        long stallAgeMs = 0;
+        for (DelayBucket bucket : buckets.values()) {
+            if (bucket.sealed) {
+                sealedBuckets++;
+            } else if (bucket.seq == activeSeq) {
+                activeBuckets++;
+            }
+            indexEntries += bucket.indexCardinality();
+            long stalledSince = bucket.stalledSince;
+            if (stalledSince > 0) {
+                stallAgeMs = Math.max(stallAgeMs, now - stalledSince);
+            }
+        }
+
+        Map<String, TopicMetricBean> metrics = new HashMap<>();
+        metrics.put(METRIC_ROUTE_IN_TOTAL,
+                new TopicMetricBean(METRIC_ROUTE_IN_TOTAL, routedEntries.sum(), null));
+        metrics.put(METRIC_ROUTE_IN_BYTES_TOTAL,
+                new TopicMetricBean(METRIC_ROUTE_IN_BYTES_TOTAL, routedBytes.sum(), null));
+        metrics.put(METRIC_ROUTE_DRAIN_TOTAL,
+                new TopicMetricBean(METRIC_ROUTE_DRAIN_TOTAL, rewrittenEntries.sum(), null));
+        metrics.put(METRIC_ROUTE_DRAIN_BYTES_TOTAL,
+                new TopicMetricBean(METRIC_ROUTE_DRAIN_BYTES_TOTAL, rewrittenBytes.sum(), null));
+        metrics.put(METRIC_ACTIVE_LEDGERS,
+                new TopicMetricBean(METRIC_ACTIVE_LEDGERS, buckets.size(), null));
+        metrics.put(METRIC_IN_MEMORY_INDEX_ENTRIES,
+                new TopicMetricBean(METRIC_IN_MEMORY_INDEX_ENTRIES, indexEntries, null));
+        metrics.put(METRIC_BUCKET_ACTIVE,
+                new TopicMetricBean(METRIC_BUCKET_ACTIVE, activeBuckets, null));
+        metrics.put(METRIC_BUCKET_SEALED,
+                new TopicMetricBean(METRIC_BUCKET_SEALED, sealedBuckets, null));
+        // Cold (far-future, metadata-only) buckets arrive with the index snapshot phase.
+        metrics.put(METRIC_BUCKET_COLD, new TopicMetricBean(METRIC_BUCKET_COLD, 0, null));
+        metrics.put(METRIC_WATERMARK_STALL_AGE_MS,
+                new TopicMetricBean(METRIC_WATERMARK_STALL_AGE_MS, stallAgeMs, null));
+        metrics.put(METRIC_COMPACTION_EVENTS,
+                new TopicMetricBean(METRIC_COMPACTION_EVENTS, compactionEvents.sum(), null));
+
+        long drainBytes = rewrittenBytes.sum();
+        metrics.put(METRIC_WRITE_AMPLIFICATION, new TopicMetricBean(METRIC_WRITE_AMPLIFICATION,
+                drainBytes <= 0 ? 0 : (double) (routedBytes.sum() + drainBytes) / drainBytes, null));
+        long coalescedEntries = rangeUsefulEntries.sum();
+        metrics.put(METRIC_READ_COALESCE_RATIO, new TopicMetricBean(METRIC_READ_COALESCE_RATIO,
+                coalescedEntries <= 0 ? 0 : 1 - (double) rangeReads.sum() / coalescedEntries, null));
+        long usefulBytes = rangeUsefulBytes.sum();
+        metrics.put(METRIC_READ_AMPLIFICATION, new TopicMetricBean(METRIC_READ_AMPLIFICATION,
+                usefulBytes <= 0 ? 0 : (double) rangeReadBytes.sum() / usefulBytes, null));
+
+        synchronized (statsLock) {
+            deliveryLagMs.snapshot();
+            long[] lagBuckets = deliveryLagMs.getBuckets();
+            for (int i = 0; i < lagBuckets.length; i++) {
+                if (lagBuckets[i] == 0) {
+                    continue;
+                }
+                String quantile = i == DELIVERY_LAG_BOUNDARIES.length
+                        ? "overflow" : Long.toString(DELIVERY_LAG_BOUNDARIES[i]);
+                String[] labels = {"quantile", quantile};
+                metrics.put(METRIC_DELIVERY_LAG_MS + joinKey(labels),
+                        new TopicMetricBean(METRIC_DELIVERY_LAG_MS, lagBuckets[i], labels));
+            }
+            metrics.put(METRIC_DELIVERY_LAG_MS + "_count",
+                    new TopicMetricBean(METRIC_DELIVERY_LAG_MS + "_count", deliveryLagMs.getCount(), null));
+            metrics.put(METRIC_DELIVERY_LAG_MS + "_sum",
+                    new TopicMetricBean(METRIC_DELIVERY_LAG_MS + "_sum", deliveryLagMs.getSum(), null));
+        }
+        return metrics;
+    }
+
+    private static String joinKey(String[] labelsAndValues) {
+        return labelsAndValues.length == 0 ? "" : "_" + String.join("_", labelsAndValues);
+    }
+
     long routedEntries() {
         return routedEntries.sum();
     }
@@ -1827,6 +1960,8 @@ public final class TopicDelayRouter implements AutoCloseable {
         /** Highest fully drained 512ms key whose rewrites are checkpoint-durable. */
         volatile long drainedThroughBucketTs;
         volatile boolean sealed;
+        /** When the watermark last failed to advance (ms), or -1 while it is making progress. */
+        volatile long stalledSince = -1;
         /** Appends that are durable but not yet indexed. Guarded by this. */
         private long inflightAppends;
         /** True while a reclaim is durably dropping the bucket from the registry. Guarded by this. */
@@ -1858,6 +1993,17 @@ public final class TopicDelayRouter implements AutoCloseable {
 
         synchronized boolean hasPendingEntries() {
             return !index.isEmpty();
+        }
+
+        /** Number of entries currently in the in-memory index (all 512ms buckets). */
+        synchronized long indexCardinality() {
+            long count = 0;
+            for (Long2ObjectRBTreeMap<LongBitmap> byLedger : index.values()) {
+                for (LongBitmap bitmap : byLedger.values()) {
+                    count += bitmap.cardinality();
+                }
+            }
+            return count;
         }
 
         synchronized void beginAppend() {

@@ -65,6 +65,7 @@ import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.stats.TopicMetricBean;
 import org.apache.pulsar.common.protocol.Commands;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
@@ -321,7 +322,35 @@ public class TopicDelayRouterTest {
         assertThat(businessEntries)
                 .extracting(body -> payloadOf(Unpooled.wrappedBuffer(body)))
                 .containsExactly("due-a", "due-b");
+
+        // One range read served two due entries across a hole read but not rewritten.
+        Map<String, TopicMetricBean> metrics = local.genTopicMetricMap();
+        assertThat(metrics.get(TopicDelayRouter.METRIC_READ_COALESCE_RATIO).value)
+                .isBetween(0.0, 1.0);
+        assertThat(metrics.get(TopicDelayRouter.METRIC_READ_AMPLIFICATION).value)
+                .isGreaterThan(1.0);
         local.close();
+    }
+
+    @Test
+    public void exportsRoutingMetrics() throws Exception {
+        router.append(System.currentTimeMillis() - 10, payload("metrics")).get(5, TimeUnit.SECONDS);
+        Awaitility.await().atMost(8, TimeUnit.SECONDS)
+                .until(() -> router.rewrittenEntries() == 1);
+
+        Map<String, TopicMetricBean> metrics = router.genTopicMetricMap();
+        assertThat(metrics.get(TopicDelayRouter.METRIC_ROUTE_IN_TOTAL).value).isEqualTo(1);
+        assertThat(metrics.get(TopicDelayRouter.METRIC_ROUTE_IN_BYTES_TOTAL).value).isGreaterThan(0);
+        assertThat(metrics.get(TopicDelayRouter.METRIC_ROUTE_DRAIN_TOTAL).value).isEqualTo(1);
+        assertThat(metrics.get(TopicDelayRouter.METRIC_ROUTE_DRAIN_BYTES_TOTAL).value).isGreaterThan(0);
+        assertThat(metrics.get(TopicDelayRouter.METRIC_ACTIVE_LEDGERS).value).isEqualTo(1);
+        assertThat(metrics.get(TopicDelayRouter.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isZero();
+        assertThat(metrics.get(TopicDelayRouter.METRIC_BUCKET_ACTIVE).value).isEqualTo(1);
+        assertThat(metrics.get(TopicDelayRouter.METRIC_BUCKET_SEALED).value).isZero();
+        assertThat(metrics.get(TopicDelayRouter.METRIC_WRITE_AMPLIFICATION).value).isGreaterThan(1.0);
+        assertThat(metrics.get(TopicDelayRouter.METRIC_DELIVERY_LAG_MS + "_count").value).isEqualTo(1);
+        assertThat(metrics.get(TopicDelayRouter.METRIC_DELIVERY_LAG_MS + "_sum").value)
+                .isGreaterThanOrEqualTo(10);
     }
 
     // ---------------------------------------------------------------------------------------------
