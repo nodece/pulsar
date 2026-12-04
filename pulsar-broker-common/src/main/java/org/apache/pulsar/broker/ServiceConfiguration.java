@@ -479,6 +479,13 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + " entries (bounded by one checkpoint interval) (experimental).")
     private long delayedDeliveryWriteRoutingUnloadTimeoutMillis = 5000;
 
+    @FieldContext(category = "delayedDelivery",
+            doc = "Minimum ratio of still-pending entries to a sealed delay-routing bucket's total"
+                    + " entries below which the surviving long tail is compacted into a fresh bucket"
+                    + " so a few far-future messages stop pinning the whole bucket. Set to 0 to"
+                    + " disable compaction (experimental).")
+    private double delayedDeliveryWriteRoutingCompactionMinAliveRatio = 0.10;
+
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
             Class name of the factory that implements the delayed deliver tracker.

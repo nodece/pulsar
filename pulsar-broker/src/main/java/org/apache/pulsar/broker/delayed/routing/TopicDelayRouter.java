@@ -144,6 +144,14 @@ public final class TopicDelayRouter implements AutoCloseable {
     private long bucketMaxBytes;
     private long bucketMaxAgeMillis;
 
+    /** Live/total ratio below which a sealed bucket's remaining long tail is compacted; 0 disables. */
+    private final double compactionMinAliveRatio;
+
+    /** True while one bucket is being compacted; compaction is single-flight. Guarded by this. */
+    private boolean compactionInFlight;
+    /** Target opened by the in-flight compaction (not yet in {@link #buckets}). Guarded by this. */
+    private DelayBucket compactionTarget;
+
     /** bucketSeq → bucket. */
     private final Map<Long, DelayBucket> buckets = new ConcurrentHashMap<>();
 
@@ -291,6 +299,8 @@ public final class TopicDelayRouter implements AutoCloseable {
         this.readCoalesceMaxGap = positiveOr(config.getDelayedDeliveryWriteRoutingReadCoalesceMaxGap(), 8);
         this.checkpointIntervalMillis =
                 positiveOr(config.getDelayedDeliveryWriteRoutingCheckpointIntervalMillis(), 1000L);
+        this.compactionMinAliveRatio =
+                config.getDelayedDeliveryWriteRoutingCompactionMinAliveRatio();
         this.executor = pulsar.getExecutor();
         // The raw topic name carries a "persistent://" scheme whose "//" would create an empty
         // (illegal) path segment in the metadata store — use the scheme-free encoding instead.
@@ -362,7 +372,18 @@ public final class TopicDelayRouter implements AutoCloseable {
 
     private CompletableFuture<Void> doRecover(String state) {
         Registry registry = Registry.parse(state);
-        return loadCheckpoints(registry.checkpointLedgerId).thenCompose(watermarks -> {
+        // A crash interrupted a compaction: the half-built target was never committed, so
+        // discard it and clear the marker. The source bucket is opened below and its index is
+        // rebuilt from scratch, so the next round re-migrates the long tail losslessly.
+        CompletableFuture<Void> discardInterrupted = registry.compactingNew < 0
+                ? CompletableFuture.completedFuture(null)
+                : CompletableFuture.completedFuture(null).thenRun(() -> {
+                    deleteBucketStorage(registry.compactingNew);
+                    updateRegistry(reg -> reg.withoutCompacting());
+                });
+        return discardInterrupted
+                .thenCompose(__ -> loadCheckpoints(registry.checkpointLedgerId))
+                .thenCompose(watermarks -> {
             List<CompletableFuture<Void>> opens = new ArrayList<>();
             for (long seq : registry.allBuckets()) {
                 long drainedThrough = watermarks.getOrDefault(seq, 0L);
@@ -693,48 +714,58 @@ public final class TopicDelayRouter implements AutoCloseable {
         nextDeliverAt.accumulateAndGet(deliverAt, Math::min);
         inflightAppends.incrementAndGet();
         updateTimer();
-        return recoveryReady.thenCompose(__ -> activeBucket()).thenCompose(bucket -> {
-            // The in-flight count keeps reclaim from deleting the bucket between this append's
-            // durable write and its index insertion — otherwise the entry would be lost with
-            // the deleted bucket.
-            bucket.beginAppend();
-            CompletableFuture<Position> added;
-            try {
-                added = addEntry(bucket.ledger, framed);
-            } catch (Throwable t) {
-                // A synchronous throw (e.g. a rejected add executor) never reaches the
-                // whenComplete below; release the in-flight count here or the bucket can
-                // never be reclaimed.
-                bucket.endAppend();
-                return FutureUtil.<long[]>failedFuture(t);
-            }
-            return added
-                    .thenApply(position -> {
-                        bucket.addIndex(deliverAt, position.getLedgerId(), position.getEntryId());
-                        pendingDelayedBytes.addAndGet(framed.readableBytes());
-                        routedBytes.add(framed.readableBytes());
-                        return position;
-                    })
-                    .whenComplete((position, ex) -> {
-                        try {
-                            if (ex == null) {
-                                appendVersion.incrementAndGet();
-                                routedEntries.increment();
-                                // The round's floor recompute may have run while this append was
-                                // in flight; re-lower the floor and re-arm once it is durable.
-                                nextDeliverAt.accumulateAndGet(deliverAt, Math::min);
-                                maybeSeal(bucket);
-                                updateTimer();
-                            }
-                        } finally {
-                            bucket.endAppend();
+        return recoveryReady.thenCompose(__ -> activeBucket())
+                .thenCompose(bucket -> appendToBucket(bucket, deliverAt, framed))
+                .whenComplete((__, ex) -> {
+                    inflightAppends.decrementAndGet();
+                    framed.release();
+                });
+    }
+
+    /**
+     * Appends into the given bucket, or re-routes to the bucket that replaced it when the bucket
+     * was frozen for compaction after this append resolved it (a seal already resets the active
+     * sequence, so a replacement is created on demand). The in-flight count keeps reclaim and
+     * compaction from deleting the bucket between this append's durable write and its index
+     * insertion — otherwise the entry would be lost.
+     */
+    private CompletableFuture<long[]> appendToBucket(DelayBucket bucket, long deliverAt,
+            ByteBuf framed) {
+        if (!bucket.beginAppend()) {
+            return activeBucket().thenCompose(next -> appendToBucket(next, deliverAt, framed));
+        }
+        CompletableFuture<Position> added;
+        try {
+            added = addEntry(bucket.ledger, framed);
+        } catch (Throwable t) {
+            // A synchronous throw (e.g. a rejected add executor) never reaches the whenComplete
+            // below; release the in-flight count here or the bucket can never be reclaimed.
+            bucket.endAppend();
+            return FutureUtil.<long[]>failedFuture(t);
+        }
+        return added
+                .thenApply(position -> {
+                    bucket.addIndex(deliverAt, position.getLedgerId(), position.getEntryId());
+                    pendingDelayedBytes.addAndGet(framed.readableBytes());
+                    routedBytes.add(framed.readableBytes());
+                    return position;
+                })
+                .whenComplete((position, ex) -> {
+                    try {
+                        if (ex == null) {
+                            appendVersion.incrementAndGet();
+                            routedEntries.increment();
+                            // The round's floor recompute may have run while this append was
+                            // in flight; re-lower the floor and re-arm once it is durable.
+                            nextDeliverAt.accumulateAndGet(deliverAt, Math::min);
+                            maybeSeal(bucket);
+                            updateTimer();
                         }
-                    })
-                    .thenApply(position -> new long[]{position.getLedgerId(), position.getEntryId()});
-        }).whenComplete((__, ex) -> {
-            inflightAppends.decrementAndGet();
-            framed.release();
-        });
+                    } finally {
+                        bucket.endAppend();
+                    }
+                })
+                .thenApply(position -> new long[]{position.getLedgerId(), position.getEntryId()});
     }
 
     private CompletableFuture<DelayBucket> activeBucket() {
@@ -851,15 +882,23 @@ public final class TopicDelayRouter implements AutoCloseable {
         AtomicLong floor = new AtomicLong(Long.MAX_VALUE);
 
         List<CompletableFuture<Void>> rounds = new ArrayList<>();
-        buckets.values().stream()
+        // Iterate a snapshot: a compaction finishing mid-round removes/replaces map entries.
+        new ArrayList<>(buckets.values()).stream()
                 .sorted(Comparator.comparingLong((DelayBucket b) -> b.firstBucketTs())
                         .thenComparingLong(b -> b.seq))
                 .forEach(bucket -> {
+                    if (bucket.compacting) {
+                        // A compaction has frozen this bucket; its remaining entries move to the
+                        // target and are drained from there once the two-phase commit completes.
+                        floor.accumulateAndGet(bucket.firstBucketTs(), Math::min);
+                        return;
+                    }
                     long first = bucket.firstBucketTs();
                     if (first > cutoff) {
                         // A recovered bucket whose index came up empty (everything already
                         // covered by its checkpoint watermark) is only ever seen on this path.
                         maybeReclaim(bucket);
+                        maybeCompact(bucket);
                         floor.accumulateAndGet(first, Math::min);
                         return;
                     }
@@ -966,6 +1005,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                         rewrittenEntries.add(popped.size());
                         checkpoint(bucket.seq, bucket.drainedThroughBucketTs);
                         maybeReclaim(bucket);
+                        maybeCompact(bucket);
                     }
                     return CompletableFuture.completedFuture(null);
                 });
@@ -1164,6 +1204,164 @@ public final class TopicDelayRouter implements AutoCloseable {
                 log.warn().attr("bucket", seq).exceptionMessage(exception)
                         .log("Failed to delete a drained delay bucket;"
                                 + " it is unreferenced and leaks until the next restart");
+            }
+        }, null);
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Long-tail compaction
+    // --------------------------------------------------------------------------------------------
+
+    /**
+     * Compacts a sealed bucket whose live long tail is small relative to everything it ever held
+     * (e.g. a handful of far-future messages pinning a bucket that is otherwise fully drained):
+     * the remaining entries are copied into a fresh bucket and the old ledger is released. The
+     * bucket is frozen for the duration, so the drain and reclaim paths skip it.
+     */
+    private void maybeCompact(DelayBucket bucket) {
+        long newSeq;
+        synchronized (this) {
+            if (closed.get() || compactionInFlight) {
+                return;
+            }
+            if (!bucket.beginCompacting(compactionMinAliveRatio)) {
+                return;
+            }
+            compactionInFlight = true;
+            newSeq = nextBucketSeq.incrementAndGet();
+        }
+        updateRegistry(reg -> reg.withCompacting(newSeq, bucket.seq))
+                .thenCompose(__ -> openCompactionTarget(newSeq))
+                .thenCompose(target -> migrateEntries(bucket, target)
+                        .thenCompose(__ -> finishCompaction(bucket, target)))
+                .whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        abortCompaction(bucket, newSeq);
+                    }
+                });
+    }
+
+    private CompletableFuture<DelayBucket> openCompactionTarget(long seq) {
+        return openBucket(seq).thenCompose(target -> {
+            synchronized (this) {
+                if (!closed.get()) {
+                    compactionTarget = target;
+                    return CompletableFuture.completedFuture(target);
+                }
+            }
+            closeBucket(target);
+            return FutureUtil.failedFuture(new ManagedLedgerException("Delay router closed"));
+        });
+    }
+
+    /**
+     * Copies every remaining entry of the source bucket into the target verbatim (the frame already
+     * carries its deliverAt header) and re-indexes it under the same 512ms key. The source index is
+     * left untouched: if the migration fails halfway, it still describes every entry, so nothing is
+     * lost and the next round retries.
+     */
+    private CompletableFuture<Void> migrateEntries(DelayBucket source, DelayBucket target) {
+        List<Popped> entries = new ArrayList<>();
+        synchronized (source) {
+            for (var tsEntry : source.index.long2ObjectEntrySet()) {
+                long ts = tsEntry.getLongKey();
+                for (var byLedger : tsEntry.getValue().long2ObjectEntrySet()) {
+                    long ledgerId = byLedger.getLongKey();
+                    byLedger.getValue().forEachLong(entryId ->
+                            entries.add(new Popped(ts, ledgerId, entryId)));
+                }
+            }
+        }
+        CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
+        for (Popped pop : entries) {
+            chain = chain.thenCompose(__ -> migrateEntry(source, target, pop));
+        }
+        return chain;
+    }
+
+    private CompletableFuture<Void> migrateEntry(DelayBucket source, DelayBucket target, Popped pop) {
+        return readEntry(source.ledger, PositionFactory.create(pop.ledgerId(), pop.entryId()))
+                .thenCompose(entry -> {
+                    ByteBuf framed;
+                    try {
+                        ByteBuf data = entry.getDataBuffer();
+                        framed = Unpooled.buffer(data.readableBytes());
+                        framed.writeBytes(data, data.readerIndex(), data.readableBytes());
+                    } finally {
+                        entry.release();
+                    }
+                    long deliverAt = framed.readableBytes() >= Long.BYTES
+                            ? framed.getLong(framed.readerIndex()) : pop.bucketTs();
+                    return addEntry(target.ledger, framed)
+                            .thenAccept(position -> target.addIndex(deliverAt,
+                                    position.getLedgerId(), position.getEntryId()))
+                            .whenComplete((__, ___) -> framed.release());
+                });
+    }
+
+    /**
+     * Two-phase commit: the registry durably lists the target and drops the source before the
+     * old ledger is deleted, so a crash in between recovers the committed target exactly once.
+     */
+    private CompletableFuture<Void> finishCompaction(DelayBucket source, DelayBucket target) {
+        synchronized (target) {
+            target.sealed = true;
+        }
+        return updateRegistry(reg -> reg.withSealed(target.seq).withoutBucket(source.seq)
+                .withoutCompacting()).thenRun(() -> {
+            boolean tracked;
+            synchronized (this) {
+                tracked = compactionTarget == target;
+                if (tracked) {
+                    compactionTarget = null;
+                }
+                compactionInFlight = false;
+            }
+            buckets.remove(source.seq);
+            if (closed.get()) {
+                // Committed even though the router is closing: the target was never added to the
+                // live map, so close it here unless the shutdown path already did.
+                if (tracked) {
+                    closeBucket(target);
+                }
+            } else {
+                buckets.put(target.seq, target);
+                updateTimer();
+            }
+            deleteBucketStorage(source.seq);
+            compactionEvents.increment();
+        });
+    }
+
+    /**
+     * Rolls a failed compaction back: the marker is cleared, the half-built target deleted, and
+     * the source unfrozen. Its index was never touched, so it still owns every entry.
+     */
+    private void abortCompaction(DelayBucket source, long newSeq) {
+        DelayBucket target;
+        synchronized (this) {
+            target = compactionTarget;
+            compactionTarget = null;
+            compactionInFlight = false;
+        }
+        if (target != null) {
+            closeBucket(target);
+        }
+        source.endCompacting();
+        updateRegistry(reg -> reg.withoutCompacting());
+        deleteBucketStorage(newSeq);
+    }
+
+    private void closeBucket(DelayBucket bucket) {
+        bucket.ledger.asyncClose(new AsyncCallbacks.CloseCallback() {
+            @Override
+            public void closeComplete(Object ctx) {
+            }
+
+            @Override
+            public void closeFailed(ManagedLedgerException exception, Object ctx) {
+                log.warn().attr("bucket", bucket.seq).exceptionMessage(exception)
+                        .log("Failed to close a delay bucket after compaction");
             }
         }, null);
     }
@@ -1565,17 +1763,26 @@ public final class TopicDelayRouter implements AutoCloseable {
         final long activeSeq;
         final List<Long> sealed;
         final long checkpointLedgerId;
+        /** Bucket being built by an interrupted-or-running compaction, or -1. */
+        final long compactingNew;
+        /** Sealed bucket whose long tail is being migrated away, or -1. */
+        final long compactingOld;
 
-        Registry(long activeSeq, List<Long> sealed, long checkpointLedgerId) {
+        Registry(long activeSeq, List<Long> sealed, long checkpointLedgerId,
+                long compactingNew, long compactingOld) {
             this.activeSeq = activeSeq;
             this.sealed = sealed;
             this.checkpointLedgerId = checkpointLedgerId;
+            this.compactingNew = compactingNew;
+            this.compactingOld = compactingOld;
         }
 
         static Registry parse(String value) {
             long active = -1;
             List<Long> sealed = new ArrayList<>();
             long ckpt = -1;
+            long compactingNew = -1;
+            long compactingOld = -1;
             for (String part : value.split(";")) {
                 if (part.startsWith("active=")) {
                     active = Long.parseLong(part.substring(7));
@@ -1588,9 +1795,16 @@ public final class TopicDelayRouter implements AutoCloseable {
                     }
                 } else if (part.startsWith("ckpt=")) {
                     ckpt = Long.parseLong(part.substring(5));
+                } else if (part.startsWith("compacting=")) {
+                    String pair = part.substring(11);
+                    int colon = pair.indexOf(':');
+                    if (colon > 0) {
+                        compactingNew = Long.parseLong(pair.substring(0, colon));
+                        compactingOld = Long.parseLong(pair.substring(colon + 1));
+                    }
                 }
             }
-            return new Registry(active, sealed, ckpt);
+            return new Registry(active, sealed, ckpt, compactingNew, compactingOld);
         }
 
         String encode() {
@@ -1601,7 +1815,11 @@ public final class TopicDelayRouter implements AutoCloseable {
                 }
                 sb.append(sealed.get(i));
             }
-            return sb.append(";ckpt=").append(checkpointLedgerId).toString();
+            sb.append(";ckpt=").append(checkpointLedgerId);
+            if (compactingNew >= 0) {
+                sb.append(";compacting=").append(compactingNew).append(':').append(compactingOld);
+            }
+            return sb.toString();
         }
 
         List<Long> allBuckets() {
@@ -1622,7 +1840,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             if (activeSeq >= 0 && activeSeq != seq && !next.contains(activeSeq)) {
                 next.add(activeSeq);
             }
-            return new Registry(seq, next, checkpointLedgerId);
+            return new Registry(seq, next, checkpointLedgerId, compactingNew, compactingOld);
         }
 
         Registry withSealed(long seq) {
@@ -1630,17 +1848,28 @@ public final class TopicDelayRouter implements AutoCloseable {
             if (!next.contains(seq)) {
                 next.add(seq);
             }
-            return new Registry(activeSeq, next, checkpointLedgerId);
+            return new Registry(activeSeq, next, checkpointLedgerId, compactingNew, compactingOld);
         }
 
         Registry withoutBucket(long seq) {
             List<Long> next = new ArrayList<>(sealed);
             next.remove(seq);
-            return new Registry(activeSeq == seq ? -1 : activeSeq, next, checkpointLedgerId);
+            return new Registry(activeSeq == seq ? -1 : activeSeq, next, checkpointLedgerId,
+                    compactingNew, compactingOld);
         }
 
         Registry withCheckpointLedger(long ledgerId) {
-            return new Registry(activeSeq, sealed, ledgerId);
+            return new Registry(activeSeq, sealed, ledgerId, compactingNew, compactingOld);
+        }
+
+        /** Marks a compaction in flight so recovery discards the half-built target bucket. */
+        Registry withCompacting(long newSeq, long oldSeq) {
+            return new Registry(activeSeq, new ArrayList<>(sealed), checkpointLedgerId, newSeq, oldSeq);
+        }
+
+        /** Clears the compaction marker once the target is committed or discarded. */
+        Registry withoutCompacting() {
+            return new Registry(activeSeq, new ArrayList<>(sealed), checkpointLedgerId, -1, -1);
         }
     }
 
@@ -1709,6 +1938,15 @@ public final class TopicDelayRouter implements AutoCloseable {
 
     /** Closes the bucket managed ledgers currently held, e.g. before retrying a failed recovery. */
     private void closeRecoveredBuckets() {
+        DelayBucket target;
+        synchronized (this) {
+            target = compactionTarget;
+            compactionTarget = null;
+            compactionInFlight = false;
+        }
+        if (target != null) {
+            closeBucket(target);
+        }
         for (DelayBucket bucket : buckets.values()) {
             bucket.ledger.asyncClose(new AsyncCallbacks.CloseCallback() {
                 @Override
@@ -1743,6 +1981,14 @@ public final class TopicDelayRouter implements AutoCloseable {
                 seqs.add(seq);
             }
         }
+        // A half-built compaction target is not in the sealed list but still has storage.
+        if (registry.compactingNew >= 0) {
+            seqs.add(registry.compactingNew);
+        }
+        synchronized (this) {
+            compactionInFlight = false;
+            compactionTarget = null;
+        }
         buckets.clear();
         activeSeq = -1;
         nextBucketSeq.set(0);
@@ -1773,6 +2019,14 @@ public final class TopicDelayRouter implements AutoCloseable {
             if (!seqs.contains(seq)) {
                 seqs.add(seq);
             }
+        }
+        // A half-built compaction target is not in the sealed list but still has storage.
+        if (registry.compactingNew >= 0) {
+            seqs.add(registry.compactingNew);
+        }
+        synchronized (this) {
+            compactionInFlight = false;
+            compactionTarget = null;
         }
         buckets.clear();
         for (long seq : seqs) {
@@ -1962,6 +2216,8 @@ public final class TopicDelayRouter implements AutoCloseable {
         volatile boolean sealed;
         /** When the watermark last failed to advance (ms), or -1 while it is making progress. */
         volatile long stalledSince = -1;
+        /** True while this bucket's surviving long tail is being migrated to a fresh bucket. */
+        volatile boolean compacting;
         /** Appends that are durable but not yet indexed. Guarded by this. */
         private long inflightAppends;
         /** True while a reclaim is durably dropping the bucket from the registry. Guarded by this. */
@@ -2006,8 +2262,13 @@ public final class TopicDelayRouter implements AutoCloseable {
             return count;
         }
 
-        synchronized void beginAppend() {
+        /** Reserves an in-flight append slot; false when frozen for compaction. */
+        synchronized boolean beginAppend() {
+            if (compacting) {
+                return false;
+            }
             inflightAppends++;
+            return true;
         }
 
         synchronized void endAppend() {
@@ -2020,8 +2281,38 @@ public final class TopicDelayRouter implements AutoCloseable {
          * with the bucket.
          */
         synchronized boolean readyToReclaim() {
-            return sealed && !reclaiming && index.isEmpty() && inflightAppends == 0
+            return sealed && !reclaiming && !compacting && index.isEmpty() && inflightAppends == 0
                     && drainedThroughBucketTs >= roundUp(maxDeliverAt);
+        }
+
+        /**
+         * Starts compaction when this sealed bucket keeps almost nothing alive: fewer than
+         * {@code minAliveRatio} of the entries it ever held remain pending. A ratio <= 0 disables
+         * compaction; a bucket that is already compacted (or still mostly live) declines.
+         */
+        synchronized boolean beginCompacting(double minAliveRatio) {
+            // An in-flight append may still index into this bucket after the snapshot is taken;
+            // freezing now would let the migration miss it and delete the entry with the source.
+            if (compacting || !sealed || index.isEmpty() || inflightAppends > 0
+                    || minAliveRatio <= 0) {
+                return false;
+            }
+            long alive = 0;
+            for (var byLedger : index.values()) {
+                for (LongBitmap bitmap : byLedger.values()) {
+                    alive += bitmap.cardinality();
+                }
+            }
+            long total = ledger.getNumberOfEntries();
+            if (total <= 0 || alive >= minAliveRatio * total) {
+                return false;
+            }
+            compacting = true;
+            return true;
+        }
+
+        synchronized void endCompacting() {
+            compacting = false;
         }
 
         synchronized boolean beginReclaim() {

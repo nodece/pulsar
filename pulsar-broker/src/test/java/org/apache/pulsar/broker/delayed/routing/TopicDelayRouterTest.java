@@ -99,6 +99,8 @@ public class TopicDelayRouterTest {
     private ManagedLedger businessLedger;
     private List<byte[]> businessEntries;
     private TopicDelayRouter router;
+    /** Overridable compaction threshold; routers built after a test sets it inherit the value. */
+    private double compactionMinAliveRatio = 0.10;
 
     @BeforeMethod
     void setUp() throws Exception {
@@ -109,6 +111,7 @@ public class TopicDelayRouterTest {
         ledgerIds.set(0);
         checkpointStore.clear();
         checkpointIds.set(100);
+        compactionMinAliveRatio = 0.10;
         executor = Executors.newSingleThreadScheduledExecutor();
 
         factory = mock(ManagedLedgerFactory.class);
@@ -500,6 +503,130 @@ public class TopicDelayRouterTest {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // Long-tail compaction
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    public void compactsASealedBucketWithATinyLiveTail() throws Exception {
+        compactionMinAliveRatio = 0.5;
+        ScheduledExecutorService silent = mock(ScheduledExecutorService.class);
+        TopicDelayRouter local = newRouter(silent);
+        local.overrideBucketMaxEntriesForTest(10);
+        long now = System.currentTimeMillis();
+        List<CompletableFuture<long[]>> appends = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            appends.add(local.append(now - 1000, payload("due-" + i)));
+        }
+        // The tenth entry seals bucket 1 and is far in the future: a tiny live tail.
+        appends.add(local.append(now + 60_000, payload("far-future")));
+        CompletableFuture.allOf(appends.toArray(new CompletableFuture[0])).get(5, TimeUnit.SECONDS);
+
+        local.rewriteDue().get(5, TimeUnit.SECONDS);
+
+        // The nine due entries are written back; the far-future entry is migrated into a fresh
+        // bucket and the old ledger released.
+        Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
+                local.genTopicMetricMap().get(TopicDelayRouter.METRIC_COMPACTION_EVENTS).value == 1);
+        assertThat(deletedLedgers).contains(bucketName(1));
+        assertThat(mlStore).containsKey(bucketName(2));
+        assertThat(businessEntries)
+                .extracting(body -> payloadOf(Unpooled.wrappedBuffer(body)))
+                .containsExactlyInAnyOrder("due-0", "due-1", "due-2", "due-3", "due-4",
+                        "due-5", "due-6", "due-7", "due-8");
+
+        // The migrated entry is still pending, now owned by the fresh bucket, and nothing is lost.
+        assertThat(local.getPendingDelayedBytes()).isPositive();
+        assertThat(local.genTopicMetricMap()
+                .get(TopicDelayRouter.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isEqualTo(1);
+        local.close();
+    }
+
+    @Test
+    public void abortsCompactionWhenTheTargetAppendFails() throws Exception {
+        compactionMinAliveRatio = 0.5;
+        ScheduledExecutorService silent = mock(ScheduledExecutorService.class);
+        TopicDelayRouter local = newRouter(silent);
+        local.overrideBucketMaxEntriesForTest(10);
+        // Make appends into the compaction target (bucket 2) fail; the source keeps working.
+        doAnswer(inv -> {
+            String name = inv.getArgument(0);
+            AsyncCallbacks.OpenLedgerCallback cb = inv.getArgument(2);
+            mlStore.computeIfAbsent(name, k -> new CopyOnWriteArrayList<>());
+            mlProperties.computeIfAbsent(name, k -> new ConcurrentHashMap<>());
+            ManagedLedger ledger = fakeLedger(name);
+            if (name.equals(bucketName(2))) {
+                doAnswer(failInv -> {
+                    AsyncCallbacks.AddEntryCallback acb = failInv.getArgument(1);
+                    acb.addFailed(new ManagedLedgerException("target unavailable"), null);
+                    return null;
+                }).when(ledger).asyncAddEntry(any(ByteBuf.class), any(), any());
+            }
+            cb.openLedgerComplete(ledger, null);
+            return null;
+        }).when(factory).asyncOpen(any(), any(ManagedLedgerConfig.class),
+                any(AsyncCallbacks.OpenLedgerCallback.class), any(), any());
+
+        long now = System.currentTimeMillis();
+        List<CompletableFuture<long[]>> appends = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            appends.add(local.append(now - 1000, payload("due-" + i)));
+        }
+        appends.add(local.append(now + 60_000, payload("far-future")));
+        CompletableFuture.allOf(appends.toArray(new CompletableFuture[0])).get(5, TimeUnit.SECONDS);
+        local.rewriteDue().get(5, TimeUnit.SECONDS);
+
+        // Rolled back: the half-built target is deleted, the marker cleared, the source intact.
+        Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
+                deletedLedgers.contains(bucketName(2))
+                        && !mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY)
+                        .contains("compacting"));
+        assertThat(mlStore).containsKey(bucketName(1));
+        assertThat(local.genTopicMetricMap().get(TopicDelayRouter.METRIC_COMPACTION_EVENTS).value)
+                .isZero();
+        assertThat(local.genTopicMetricMap()
+                .get(TopicDelayRouter.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isEqualTo(1);
+        local.close();
+    }
+
+    @Test
+    public void recoveryDiscardsTheHalfBuiltCompactionTarget() throws Exception {
+        long now = System.currentTimeMillis();
+        router.close(); // simulate a crash: the registry and bucket storages survive
+        mlStore.computeIfAbsent(bucketName(1), k -> new CopyOnWriteArrayList<>())
+                .add(framedDelayed(now + 60_000, "survivor"));
+        mlStore.computeIfAbsent(bucketName(2), k -> new CopyOnWriteArrayList<>())
+                .add(framedDelayed(now + 60_000, "half-built"));
+        mlProperties.get("business").put(TopicDelayRouter.REGISTRY_PROPERTY,
+                "active=-1;sealed=1;ckpt=-1;compacting=2:1");
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+
+        Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
+                deletedLedgers.contains(bucketName(2))
+                        && !mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY)
+                        .contains("compacting"));
+        // The source bucket was recovered and still owns the pending entry.
+        Awaitility.await().atMost(8, TimeUnit.SECONDS)
+                .until(() -> recovered.getPendingDelayedBytes() > 0);
+        assertThat(mlStore).containsKey(bucketName(1));
+        recovered.close();
+    }
+
+    @Test
+    public void registryRoundTripsTheCompactionMarker() {
+        TopicDelayRouter.Registry parsed = TopicDelayRouter.Registry.parse(
+                "active=-1;sealed=1,3;ckpt=7;compacting=4:3");
+        assertThat(parsed.compactingNew).isEqualTo(4);
+        assertThat(parsed.compactingOld).isEqualTo(3);
+        assertThat(TopicDelayRouter.Registry.parse(parsed.encode()).compactingNew).isEqualTo(4);
+
+        // Histories without the optional marker parse to no compaction.
+        assertThat(TopicDelayRouter.Registry.parse("active=1;sealed=;ckpt=-1").compactingNew)
+                .isEqualTo(-1);
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Index math
     // ---------------------------------------------------------------------------------------------
 
@@ -543,6 +670,7 @@ public class TopicDelayRouterTest {
         config.setManagedLedgerDefaultWriteQuorum(1);
         config.setManagedLedgerDefaultAckQuorum(1);
         config.setDelayedDeliveryTickTimeMillis(100);
+        config.setDelayedDeliveryWriteRoutingCompactionMinAliveRatio(compactionMinAliveRatio);
         return config;
     }
 
@@ -728,6 +856,19 @@ public class TopicDelayRouterTest {
     /** A headers-and-payload frame whose metadata carries the given deliverAtTime. */
     private static ByteBuf delayedPayload(String value, long deliverAtTime) {
         return frame(validMetadata().setDeliverAtTime(deliverAtTime), value);
+    }
+
+    /** A stored delay-ledger entry: the 8-byte deliverAt header followed by the body frame. */
+    private static byte[] framedDelayed(long deliverAt, String value) {
+        ByteBuf body = payload(value);
+        ByteBuf framed = Unpooled.buffer(8 + body.readableBytes());
+        framed.writeLong(deliverAt);
+        framed.writeBytes(body);
+        byte[] copy = new byte[framed.readableBytes()];
+        framed.getBytes(framed.readerIndex(), copy);
+        body.release();
+        framed.release();
+        return copy;
     }
 
     private static MessageMetadata validMetadata() {
