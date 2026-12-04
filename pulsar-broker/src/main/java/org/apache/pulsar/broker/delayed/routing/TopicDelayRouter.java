@@ -129,6 +129,9 @@ public final class TopicDelayRouter implements AutoCloseable {
     /** Maximum entry-id gap coalesced into one range read during a drain. */
     private final int readCoalesceMaxGap;
 
+    /** Interval of the delay-domain producer-sequence flush (aligned with the checkpoint cadence). */
+    private final long checkpointIntervalMillis;
+
     /** Precomputed bucket-name prefix (scheme-free persistence encoding — a valid ML name). */
     private final String bucketNamePrefix;
 
@@ -185,6 +188,20 @@ public final class TopicDelayRouter implements AutoCloseable {
             CompletableFuture.completedFuture(null);
     private volatile boolean registryDirty;
 
+    /**
+     * Delay-domain producer sequencing. Delayed sends bypass the business-ledger deduplication, so
+     * a producer retry after a lost ack would land the same message twice in the delay storage.
+     * The router keeps the last sequence accepted per producer and suppresses repeats.
+     */
+    private final Object dedupLock = new Object();
+    private final Map<String, ProducerSeqState> producerSeqs = new HashMap<>(); // Guarded by dedupLock
+    /** Producer names whose last sequence advanced since the last checkpoint flush. */
+    private final Set<String> dedupDirty = new HashSet<>();                     // Guarded by dedupLock
+    private boolean dedupFlushScheduled;                                        // Guarded by dedupLock
+
+    /** Marker that prefixes a dedup record in the checkpoint ledger (watermarks stay 16 raw bytes). */
+    private static final byte DEDUP_RECORD_MARKER = (byte) 0xFF;
+
     private final Object timerLock = new Object();
     private ScheduledFuture<?> armedTimer;         // Guarded by timerLock
     private long currentTarget = Long.MAX_VALUE;   // Guarded by timerLock
@@ -224,6 +241,8 @@ public final class TopicDelayRouter implements AutoCloseable {
         this.bucketMaxAgeMillis = positiveOr(config.getDelayedDeliveryWriteRoutingBucketMaxAgeMillis(),
                 300_000);
         this.readCoalesceMaxGap = positiveOr(config.getDelayedDeliveryWriteRoutingReadCoalesceMaxGap(), 8);
+        this.checkpointIntervalMillis =
+                positiveOr(config.getDelayedDeliveryWriteRoutingCheckpointIntervalMillis(), 1000L);
         this.executor = pulsar.getExecutor();
         // The raw topic name carries a "persistent://" scheme whose "//" would create an empty
         // (illegal) path segment in the metadata store — use the scheme-free encoding instead.
@@ -361,7 +380,12 @@ public final class TopicDelayRouter implements AutoCloseable {
                 for (LedgerEntry entry : batch) {
                     ByteBuf buf = entry.getEntryBuffer();
                     try {
-                        watermarks.merge(buf.readLong(), buf.readLong(), Math::max);
+                        if (buf.readableBytes() >= 1
+                                && buf.getByte(buf.readerIndex()) == DEDUP_RECORD_MARKER) {
+                            readDedupRecord(buf);
+                        } else if (buf.readableBytes() >= 16) {
+                            watermarks.merge(buf.readLong(), buf.readLong(), Math::max);
+                        }
                     } finally {
                         entry.close();
                     }
@@ -369,6 +393,23 @@ public final class TopicDelayRouter implements AutoCloseable {
             }
             return readCheckpointRange(handle, end + 1, to, watermarks);
         });
+    }
+
+    /** Reads a {@code [0xFF][nameLen:2][name][lastSeq:8]} dedup record from the checkpoint. */
+    private void readDedupRecord(ByteBuf buf) {
+        buf.readByte();
+        int nameLength = buf.readUnsignedShort();
+        byte[] nameBytes = new byte[nameLength];
+        buf.readBytes(nameBytes);
+        long sequenceId = buf.readLong();
+        String producerName = new String(nameBytes, StandardCharsets.UTF_8);
+        synchronized (dedupLock) {
+            ProducerSeqState state =
+                    producerSeqs.computeIfAbsent(producerName, k -> new ProducerSeqState());
+            if (sequenceId > state.durableSeq) {
+                state.durableSeq = sequenceId;
+            }
+        }
     }
 
     /**
@@ -494,9 +535,93 @@ public final class TopicDelayRouter implements AutoCloseable {
 
     /**
      * Routes a delayed message into the active bucket. Returns the bucket-managed-ledger position
-     * as the producer-visible messageId.
+     * as the producer-visible messageId. When topic deduplication is enabled, a producer retry of
+     * the same sequence is acknowledged without routing the message a second time.
      */
     public CompletableFuture<long[]> append(long deliverAt, ByteBuf headersAndPayload) {
+        String producerName = null;
+        long sequenceId = -1;
+        if (topic.isDeduplicationEnabled()) {
+            MessageMetadata metadata = parseMetadata(headersAndPayload);
+            if (metadata != null && metadata.hasProducerName() && metadata.hasSequenceId()
+                    && metadata.getSequenceId() >= 0) {
+                producerName = metadata.getProducerName();
+                sequenceId = metadata.getSequenceId();
+            }
+        }
+        if (producerName != null) {
+            return appendWithDedup(deliverAt, headersAndPayload, producerName, sequenceId);
+        }
+        return doAppend(deliverAt, headersAndPayload);
+    }
+
+    private CompletableFuture<long[]> appendWithDedup(long deliverAt, ByteBuf headersAndPayload,
+            String producerName, long sequenceId) {
+        synchronized (dedupLock) {
+            ProducerSeqState state =
+                    producerSeqs.computeIfAbsent(producerName, k -> new ProducerSeqState());
+            long barrier = Math.max(state.durableSeq, state.pendingSeq);
+            if (sequenceId <= barrier) {
+                if (sequenceId == state.pendingSeq && state.pending != null) {
+                    // A retry that raced the original in flight: share its outcome.
+                    return state.pending;
+                }
+                // Already accepted: acknowledge like the business-ledger dedup path does.
+                return CompletableFuture.completedFuture(new long[]{-1, -1});
+            }
+            state.pendingSeq = sequenceId;
+            CompletableFuture<long[]> appended = doAppend(deliverAt, headersAndPayload);
+            state.pending = appended;
+            appended.whenComplete((position, ex) -> {
+                if (ex == null) {
+                    onDedupAppendSuccess(producerName, sequenceId, appended);
+                } else {
+                    onDedupAppendFailure(producerName, appended);
+                }
+            });
+            return appended;
+        }
+    }
+
+    private static MessageMetadata parseMetadata(ByteBuf headersAndPayload) {
+        try {
+            return Commands.parseMessageMetadata(headersAndPayload.duplicate());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private void onDedupAppendSuccess(String producerName, long sequenceId,
+            CompletableFuture<long[]> appended) {
+        synchronized (dedupLock) {
+            ProducerSeqState state = producerSeqs.get(producerName);
+            if (state == null) {
+                return;
+            }
+            if (sequenceId >= state.durableSeq) {
+                state.durableSeq = sequenceId;
+            }
+            if (state.pending == appended) {
+                state.pending = null;
+                state.pendingSeq = state.durableSeq;
+            }
+            dedupDirty.add(producerName);
+        }
+        scheduleDedupFlush();
+    }
+
+    private void onDedupAppendFailure(String producerName, CompletableFuture<long[]> appended) {
+        synchronized (dedupLock) {
+            ProducerSeqState state = producerSeqs.get(producerName);
+            if (state != null && state.pending == appended) {
+                state.pending = null;
+                state.pendingSeq = state.durableSeq;
+            }
+        }
+    }
+
+    /** Routes the message; the caller has already made the dedup decision. */
+    private CompletableFuture<long[]> doAppend(long deliverAt, ByteBuf headersAndPayload) {
         // Copy the frame synchronously: the caller's buffer belongs to the publish path and is
         // released as soon as publishMessage returns (the SEND frame is freed right after
         // dispatch). Copying after the async recovery/active-bucket boundary would be a
@@ -1010,6 +1135,82 @@ public final class TopicDelayRouter implements AutoCloseable {
         });
     }
 
+    /**
+     * Debounced flush of the delay-domain producer sequences: at most one flush is scheduled at a
+     * time, {@code checkpointIntervalMillis} after the first producer that advanced.
+     */
+    private void scheduleDedupFlush() {
+        synchronized (dedupLock) {
+            if (dedupFlushScheduled || dedupDirty.isEmpty() || closed.get()) {
+                return;
+            }
+            dedupFlushScheduled = true;
+        }
+        try {
+            executor.schedule(this::flushDedup, checkpointIntervalMillis, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            synchronized (dedupLock) {
+                dedupFlushScheduled = false;
+            }
+        }
+    }
+
+    private void flushDedup() {
+        synchronized (dedupLock) {
+            dedupFlushScheduled = false;
+        }
+        List<Map.Entry<String, Long>> records = new ArrayList<>();
+        synchronized (dedupLock) {
+            if (closed.get() || dedupDirty.isEmpty()) {
+                return;
+            }
+            for (String producerName : dedupDirty) {
+                ProducerSeqState state = producerSeqs.get(producerName);
+                if (state != null && state.durableSeq >= 0) {
+                    records.add(Map.entry(producerName, state.durableSeq));
+                }
+            }
+        }
+        WriteHandle handle = checkpointHandle;
+        if (handle == null) {
+            // The first checkpoint record creates the ledger; retry the flush after that.
+            ensureCheckpointLedger();
+            scheduleDedupFlush();
+            return;
+        }
+        for (Map.Entry<String, Long> record : records) {
+            appendDedupRecord(handle, record.getKey(), record.getValue());
+        }
+    }
+
+    private void appendDedupRecord(WriteHandle handle, String producerName, long sequenceId) {
+        byte[] name = producerName.getBytes(StandardCharsets.UTF_8);
+        if (name.length == 0 || name.length > 0xFFFF) {
+            // Cannot be encoded; the sequence stays in memory only.
+            return;
+        }
+        ByteBuf record = Unpooled.buffer(1 + 2 + name.length + 8);
+        record.writeByte(DEDUP_RECORD_MARKER);
+        record.writeShort(name.length);
+        record.writeBytes(name);
+        record.writeLong(sequenceId);
+        handle.appendAsync(record).whenComplete((entryId, ex) -> {
+            record.release();
+            if (ex != null) {
+                log.warn().attr("producer", producerName).exceptionMessage(ex)
+                        .log("Failed to checkpoint the delay-domain producer sequence");
+                return;
+            }
+            synchronized (dedupLock) {
+                ProducerSeqState state = producerSeqs.get(producerName);
+                // Keep it dirty if a newer sequence advanced after this flush snapshot.
+                if (state != null && state.durableSeq <= sequenceId) {
+                    dedupDirty.remove(producerName);
+                }
+            }
+        });
+    }
+
     private synchronized void ensureCheckpointLedger() {
         if (checkpointHandle != null || checkpointCreating || closed.get()) {
             return;
@@ -1428,6 +1629,10 @@ public final class TopicDelayRouter implements AutoCloseable {
         checkpointLedgerId = -1;
         closeCheckpointHandle();
         pendingCheckpointRecord = null;
+        synchronized (dedupLock) {
+            producerSeqs.clear();
+            dedupDirty.clear();
+        }
         for (long seq : seqs) {
             deleteBucketStorage(seq);
         }
@@ -1503,6 +1708,13 @@ public final class TopicDelayRouter implements AutoCloseable {
 
     /** One coalesced range read and the entry-id → entry result it produces. */
     private record RangeRead(CompletableFuture<Map<Long, Entry>> future) {
+    }
+
+    /** Last sequence accepted per producer, plus the in-flight reservation. Guarded by dedupLock. */
+    private static final class ProducerSeqState {
+        long durableSeq = -1;
+        long pendingSeq = -1;
+        CompletableFuture<long[]> pending;
     }
 
     /** One delay bucket: its managed ledger plus the time-bucketed bitmap index and watermark. */

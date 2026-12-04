@@ -467,6 +467,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + " due delayed messages (experimental).")
     private int delayedDeliveryWriteRoutingReadCoalesceMaxGap = 8;
 
+    @FieldContext(category = "delayedDelivery",
+            doc = "How often the delay-routing delay-domain producer sequence state is flushed to"
+                    + " the checkpoint ledger, in milliseconds (experimental).")
+    private long delayedDeliveryWriteRoutingCheckpointIntervalMillis = 1000;
+
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
             Class name of the factory that implements the delayed deliver tracker.

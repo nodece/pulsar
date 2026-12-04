@@ -226,6 +226,25 @@ public class TopicDelayRouterTest {
                 .containsExactly("first", "second");
     }
 
+    @Test
+    public void deduplicatesProducerRetriesOfDelayedMessages() throws Exception {
+        ScheduledExecutorService silent = mock(ScheduledExecutorService.class);
+        TopicDelayRouter local = newRouter(silent, true);
+        long deliverAt = System.currentTimeMillis() + 60_000;
+
+        local.append(deliverAt, payload("once", 7)).get(5, TimeUnit.SECONDS);
+        long[] retry = local.append(deliverAt, payload("once", 7)).get(5, TimeUnit.SECONDS);
+
+        // The retry of an already-routed sequence is acknowledged without a second bucket entry.
+        assertThat(retry).containsExactly(-1L, -1L);
+        assertThat(mlStore.get(bucketName(1))).hasSize(1);
+
+        // A newer sequence from the same producer is still routed.
+        local.append(deliverAt, payload("next", 8)).get(5, TimeUnit.SECONDS);
+        assertThat(mlStore.get(bucketName(1))).hasSize(2);
+        local.close();
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Sealing
     // ---------------------------------------------------------------------------------------------
@@ -422,6 +441,10 @@ public class TopicDelayRouterTest {
     }
 
     private TopicDelayRouter newRouter(ScheduledExecutorService routerExecutor) {
+        return newRouter(routerExecutor, false);
+    }
+
+    private TopicDelayRouter newRouter(ScheduledExecutorService routerExecutor, boolean dedupEnabled) {
         BookKeeper bookKeeper = mockBookKeeper();
         PulsarService pulsar = mock(PulsarService.class);
         when(pulsar.getDefaultManagedLedgerFactory()).thenReturn(factory);
@@ -431,6 +454,7 @@ public class TopicDelayRouterTest {
         PersistentTopic topic = mock(PersistentTopic.class);
         when(topic.getName()).thenReturn(TOPIC_NAME);
         when(topic.getManagedLedger()).thenReturn(businessLedger);
+        when(topic.isDeduplicationEnabled()).thenReturn(dedupEnabled);
         return new TopicDelayRouter(topic, pulsar);
     }
 
@@ -615,6 +639,11 @@ public class TopicDelayRouterTest {
     /** A real headers-and-payload frame: metadata (no deliverAt) followed by the raw payload. */
     private static ByteBuf payload(String value) {
         return frame(validMetadata(), value);
+    }
+
+    /** A headers-and-payload frame carrying the given producer sequence id. */
+    private static ByteBuf payload(String value, long sequenceId) {
+        return frame(validMetadata().setSequenceId(sequenceId), value);
     }
 
     /** A headers-and-payload frame whose metadata carries the given deliverAtTime. */
