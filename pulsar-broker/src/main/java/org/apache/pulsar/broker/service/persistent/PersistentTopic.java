@@ -5746,6 +5746,17 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return topicPolicies.getDelayedDeliveryMaxDelayInMillis().get();
     }
 
+    /**
+     * Whether delayed messages for this topic are routed into the delay storage at write time.
+     * Resolves the policy hierarchy (topic → namespace → broker); a topic policy that does not
+     * set the switch inherits the broker configuration.
+     */
+    public boolean isDelayedDeliveryWriteRoutingEnabled() {
+        Boolean effective = topicPolicies.getDelayedDeliveryWriteRoutingEnabled().get();
+        return effective != null ? effective
+                : brokerService.pulsar().getConfiguration().isDelayedDeliveryWriteRoutingEnabled();
+    }
+
     public int getMaxUnackedMessagesOnSubscription() {
         return topicPolicies.getMaxUnackedMessagesOnSubscription().get();
     }
@@ -5897,8 +5908,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     /** Initializes the delay router lazily on the first publish when write routing is enabled. */
     private void maybeInitDelayRouter() {
-        boolean enabled = isDelayedDeliveryEnabled()
-                && brokerService.pulsar().getConfiguration().isDelayedDeliveryWriteRoutingEnabled();
+        boolean enabled = isDelayedDeliveryEnabled() && isDelayedDeliveryWriteRoutingEnabled();
         if (delayRouter == null && !delayRouterInitFailed && (hasDelayStorage || enabled)) {
             synchronized (this) {
                 if (delayRouter == null && !delayRouterInitFailed) {

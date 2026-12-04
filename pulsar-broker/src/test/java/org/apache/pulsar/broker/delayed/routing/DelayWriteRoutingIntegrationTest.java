@@ -29,6 +29,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.common.policies.data.DelayedDeliveryPolicies;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -152,5 +153,42 @@ public class DelayWriteRoutingIntegrationTest extends BrokerTestBase {
                         .isEqualTo(TopicDelayRouter.Registry.INITIAL));
         // The pending delayed message must never surface, even past its original due time.
         assertThat(consumer.receive(7000, TimeUnit.MILLISECONDS)).isNull();
+    }
+
+    @Test(timeOut = 30000)
+    public void topicPolicyOverridesTheBrokerWriteRoutingSwitch() throws Exception {
+        String topic = newTopicName();
+        admin.topics().createNonPartitionedTopic(topic);
+        // The broker enables write routing; a topic policy turns it off for this topic only.
+        admin.topicPolicies().setDelayedDeliveryPolicy(topic, DelayedDeliveryPolicies.builder()
+                .active(true)
+                .tickTime(100)
+                .maxDeliveryDelayInMillis(Long.MAX_VALUE)
+                .writeRoutingEnabled(false)
+                .build());
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscribe();
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topic).get(10, TimeUnit.SECONDS).orElseThrow();
+        assertThat(persistentTopic.isDelayedDeliveryWriteRoutingEnabled()).isFalse();
+
+        producer.newMessage().deliverAt(System.currentTimeMillis() + 1500)
+                .value("native".getBytes(StandardCharsets.UTF_8)).send();
+
+        // With routing disabled the message stays on the native delayed path: no delay storage.
+        assertThat(persistentTopic.getManagedLedger().getProperties())
+                .doesNotContainKey(TopicDelayRouter.REGISTRY_PROPERTY);
+        Message<byte[]> received = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        assertThat(new String(received.getValue(), StandardCharsets.UTF_8)).isEqualTo("native");
+        consumer.acknowledge(received);
+
+        admin.topicPolicies().removeDelayedDeliveryPolicy(topic);
     }
 }
