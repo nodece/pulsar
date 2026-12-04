@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.delayed.routing;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Answers.RETURNS_SELF;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -26,8 +27,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.mockito.Answers.RETURNS_SELF;
-
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.nio.charset.StandardCharsets;
@@ -43,6 +42,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.api.CreateBuilder;
 import org.apache.bookkeeper.client.api.DeleteBuilder;
@@ -57,9 +57,9 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
-import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -407,6 +407,56 @@ public class TopicDelayRouterTest {
         verify(businessLedger, timeout(8000).times(2)).asyncAddEntry(any(ByteBuf.class), any(), any());
         Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
                 deletedLedgers.contains(bucketName(1)));
+    }
+
+    @Test
+    public void closeAsyncWaitsForTheInFlightRewriteRound() throws Exception {
+        AtomicReference<AsyncCallbacks.AddEntryCallback> pending = new AtomicReference<>();
+        AtomicReference<ByteBuf> pendingBody = new AtomicReference<>();
+        doAnswer(inv -> {
+            pendingBody.set(inv.getArgument(0));
+            pending.set(inv.getArgument(1));
+            return null; // hold the rewrite in flight to observe the unload wait
+        }).when(businessLedger).asyncAddEntry(any(ByteBuf.class), any(), any());
+
+        router.append(System.currentTimeMillis() + 200, payload("slow"));
+        Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() -> pending.get() != null);
+
+        CompletableFuture<Void> closed = router.closeAsync(5000);
+        assertThat(closed).isNotDone();
+
+        // Completing the rewrite lets the round finish; only then does the unload complete.
+        pending.get().addComplete(PositionFactory.create(999, 0), pendingBody.get(), null);
+        closed.get(5, TimeUnit.SECONDS);
+        assertThat(router.getPendingDelayedBytes()).isZero();
+    }
+
+    @Test
+    public void closeAsyncAbandonsTheRoundAfterTimeout() throws Exception {
+        AtomicReference<AsyncCallbacks.AddEntryCallback> pending = new AtomicReference<>();
+        doAnswer(inv -> {
+            pending.set(inv.getArgument(1));
+            return null; // never completes: the round stays in flight forever
+        }).when(businessLedger).asyncAddEntry(any(ByteBuf.class), any(), any());
+
+        router.append(System.currentTimeMillis() + 200, payload("stuck"));
+        Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() -> pending.get() != null);
+
+        // The bounded wait gives up and the unload proceeds; the watermark stays unadvanced.
+        router.closeAsync(100).get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void reportsPendingDelayedEntriesForGcAndBacklog() throws Exception {
+        router.append(System.currentTimeMillis() + 200, payload("pending")).get(5, TimeUnit.SECONDS);
+
+        assertThat(router.hasPendingDelayedEntries()).isTrue();
+        assertThat(router.getPendingDelayedBytes()).isPositive();
+
+        Awaitility.await().atMost(8, TimeUnit.SECONDS)
+                .until(() -> !router.hasPendingDelayedEntries());
+        Awaitility.await().atMost(8, TimeUnit.SECONDS)
+                .until(() -> router.getPendingDelayedBytes() == 0);
     }
 
     @Test

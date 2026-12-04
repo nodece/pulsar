@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.delayed.routing;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import it.unimi.dsi.fastutil.longs.Long2ObjectRBTreeMap;
@@ -41,12 +42,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.UnaryOperator;
-import com.google.common.annotations.VisibleForTesting;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.api.DigestType;
-import org.apache.bookkeeper.client.api.LedgerEntry;
 import org.apache.bookkeeper.client.api.LedgerEntries;
+import org.apache.bookkeeper.client.api.LedgerEntry;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.client.api.WriteHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -96,8 +96,7 @@ import org.apache.pulsar.common.util.collections.LongBitmaps;
  * </ul>
  *
  * <p>Deferred by design (follow-up phases, see the design doc): index segment persistence and
- * lazy loading, far-future dormancy, long-tail compaction, delay-scoped producer dedup, GC
- * skipping, and read-amplification upgrades.
+ * lazy loading, far-future dormancy, long-tail compaction, and read-amplification upgrades.
  */
 @CustomLog
 public final class TopicDelayRouter implements AutoCloseable {
@@ -106,7 +105,10 @@ public final class TopicDelayRouter implements AutoCloseable {
     static final int GRANULARITY_BITS = 9;
     static final long GRANULARITY_MS = 1L << GRANULARITY_BITS;
 
-    /** Registry property on the business managed ledger: "active=<seq>;sealed=<csv>;ckpt=<id>". */
+    /**
+     * Managed-ledger property holding the bucket registry, shaped as
+     * {@code active=<seq>;sealed=<csv>;ckpt=<id>}.
+     */
     public static final String REGISTRY_PROPERTY = "pulsar.delay-routing.state";
 
     /** Bucket managed-ledger name prefix — a non-topic root, never listed by topic tooling. */
@@ -175,6 +177,19 @@ public final class TopicDelayRouter implements AutoCloseable {
      * but keeping the floor low here avoids a one-tick stall between the two events.
      */
     private final AtomicLong inflightAppends = new AtomicLong();
+
+    /**
+     * Bytes appended to the delay storage whose rewrite to the business ledger has not succeeded
+     * yet. Pending delayed messages are invisible to the subscription backlog; this counter lets
+     * topic stats/quota account for them.
+     */
+    private final AtomicLong pendingDelayedBytes = new AtomicLong();
+
+    /**
+     * The drain round currently executing (or a completed placeholder); updated under {@code this}
+     * together with the {@link #drainInFlight} flag so an unload can wait for it consistently.
+     */
+    private CompletableFuture<Void> currentRound = CompletableFuture.completedFuture(null);
 
     /**
      * Authoritative registry state. The managed-ledger property is only its durable copy: reads
@@ -440,10 +455,12 @@ public final class TopicDelayRouter implements AutoCloseable {
         readEntry(bucket.ledger, PositionFactory.create(ledgerId, entryId))
                 .thenAccept(entry -> {
                     ByteBuf buf = entry.getDataBuffer();
+                    int length = buf.readableBytes();
                     try {
                         long deliverAt = buf.readLong();
                         if (roundUp(deliverAt) > drainedThrough) {
                             bucket.addIndex(deliverAt, entry.getLedgerId(), entry.getEntryId());
+                            pendingDelayedBytes.addAndGet(length);
                         }
                     } finally {
                         entry.release();
@@ -506,14 +523,23 @@ public final class TopicDelayRouter implements AutoCloseable {
     }
 
     private void runDrain() {
-        if (closed.get() || !drainInFlight.compareAndSet(false, true)) {
-            return;
+        CompletableFuture<Void> roundGuard;
+        synchronized (this) {
+            if (closed.get() || drainInFlight.get()) {
+                return;
+            }
+            drainInFlight.set(true);
+            // Published before the round starts: an unload that sees closed=false under the same
+            // monitor either also sees this guard, or runs before the round began.
+            roundGuard = new CompletableFuture<>();
+            currentRound = roundGuard;
         }
         CompletableFuture<Void> round;
         try {
             round = rewriteDue();
         } catch (Throwable t) {
             drainInFlight.set(false);
+            roundGuard.complete(null);
             log.warn().attr("topic", topic.getName()).exceptionMessage(t)
                     .log("Failed to start a rewrite round; retried on the next tick");
             updateTimer();
@@ -521,6 +547,7 @@ public final class TopicDelayRouter implements AutoCloseable {
         }
         round.whenComplete((__, ex) -> {
             drainInFlight.set(false);
+            roundGuard.complete(null);
             if (ex != null) {
                 log.warn().attr("topic", topic.getName()).exceptionMessage(ex)
                         .log("Failed to rewrite due delayed entries; retried on the next tick");
@@ -651,6 +678,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             return added
                     .thenApply(position -> {
                         bucket.addIndex(deliverAt, position.getLedgerId(), position.getEntryId());
+                        pendingDelayedBytes.addAndGet(framed.readableBytes());
                         return position;
                     })
                     .whenComplete((position, ex) -> {
@@ -911,10 +939,20 @@ public final class TopicDelayRouter implements AutoCloseable {
         List<CompletableFuture<Void>> writes = new ArrayList<>(popped.size());
         for (Popped pop : popped) {
             writes.add(readEntry(bucket.ledger, PositionFactory.create(pop.ledgerId, pop.entryId))
-                    .thenCompose(this::stripHeader)
-                    .thenCompose(this::rewriteToBusinessLedger));
+                    .thenCompose(this::rewriteEntry));
         }
         return writes;
+    }
+
+    /**
+     * Rewrites one due delay-storage entry and, only on success, removes its bytes from the pending
+     * counter (a failed entry re-enters the index and stays accounted until a later round wins).
+     */
+    private CompletableFuture<Void> rewriteEntry(Entry entry) {
+        // Captured before stripHeader releases the entry.
+        int length = entry.getDataBuffer().readableBytes();
+        return stripHeader(entry).thenCompose(this::rewriteToBusinessLedger)
+                .thenRun(() -> pendingDelayedBytes.addAndGet(-length));
     }
 
     /**
@@ -936,7 +974,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                             "Delay-storage entry not found: " + pop.ledgerId() + ":"
                                     + pop.entryId()));
                 }
-                return stripHeader(entry).thenCompose(this::rewriteToBusinessLedger);
+                return rewriteEntry(entry);
             }));
         }
         return writes;
@@ -1470,7 +1508,9 @@ public final class TopicDelayRouter implements AutoCloseable {
         });
     }
 
-    /** "active=<seq>;sealed=<csv>;ckpt=<id>" — the bucket registry, the only recovery anchor. */
+    /**
+     * The bucket registry ({@code active=<seq>;sealed=<csv>;ckpt=<id>}), the only recovery anchor.
+     */
     static final class Registry {
         static final String INITIAL = "active=-1;sealed=;ckpt=-1";
         final long activeSeq;
@@ -1569,21 +1609,52 @@ public final class TopicDelayRouter implements AutoCloseable {
     }
 
     /**
-     * Closes the router on topic unload: the timer stops and the bucket managed ledgers close, but
-     * the buckets, the registry and the checkpoints stay — the next owner recovers from them.
+     * Closes the router without waiting for the in-flight drain round: the timer stops and the
+     * bucket managed ledgers close, but the buckets, the registry and the checkpoints stay — the
+     * next owner recovers from them. A rewrite still running is abandoned with its watermark
+     * unadvanced, so its entries are re-delivered (bounded by one checkpoint interval).
      */
     @Override
     public void close() {
-        if (closed.compareAndSet(false, true)) {
-            synchronized (timerLock) {
-                if (armedTimer != null) {
-                    armedTimer.cancel(false);
-                    armedTimer = null;
-                }
-                currentTarget = Long.MAX_VALUE;
-            }
+        synchronized (this) {
+            closed.set(true);
+            cancelTimerLocked();
+        }
+        closeCheckpointHandle();
+        closeRecoveredBuckets();
+    }
+
+    /**
+     * Unload variant of {@link #close()}: refuses new drain rounds, waits at most
+     * {@code timeoutMillis} for the in-flight round so its rewrites and checkpoint land (removing
+     * the duplicate window on the next owner), then closes the handles. A timed-out round is
+     * abandoned exactly like {@link #close()}.
+     */
+    public CompletableFuture<Void> closeAsync(long timeoutMillis) {
+        CompletableFuture<Void> round;
+        synchronized (this) {
+            closed.set(true);
+            cancelTimerLocked();
+            round = currentRound;
+        }
+        CompletableFuture<Void> waited = round.handle((__, ___) -> null);
+        if (timeoutMillis > 0) {
+            waited = waited.orTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
+                    .exceptionally(ex -> null);
+        }
+        return waited.thenRun(() -> {
             closeCheckpointHandle();
             closeRecoveredBuckets();
+        });
+    }
+
+    private void cancelTimerLocked() {
+        synchronized (timerLock) {
+            if (armedTimer != null) {
+                armedTimer.cancel(false);
+                armedTimer = null;
+            }
+            currentTarget = Long.MAX_VALUE;
         }
     }
 
@@ -1633,6 +1704,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             producerSeqs.clear();
             dedupDirty.clear();
         }
+        pendingDelayedBytes.set(0);
         for (long seq : seqs) {
             deleteBucketStorage(seq);
         }
@@ -1668,6 +1740,32 @@ public final class TopicDelayRouter implements AutoCloseable {
     // --------------------------------------------------------------------------------------------
     // Stats
     // --------------------------------------------------------------------------------------------
+
+    /**
+     * Whether the delay storage still holds entries that have not been rewritten to the business
+     * ledger. Pending delayed messages are invisible to the subscription backlog, so a topic that
+     * still holds them must not be collected by the inactive-topic GC.
+     */
+    public boolean hasPendingDelayedEntries() {
+        if (!recoveryReady.isDone() || inflightAppends.get() > 0) {
+            return true;
+        }
+        for (DelayBucket bucket : buckets.values()) {
+            if (bucket.hasPendingEntries()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Estimated bytes of pending delayed messages: appended frame sizes minus the frame sizes of
+     * entries successfully rewritten. Accounted into the topic backlog/stats so that delayed
+     * messages are visible to quota enforcement before they reach the business ledger.
+     */
+    public long getPendingDelayedBytes() {
+        return Math.max(0, pendingDelayedBytes.get());
+    }
 
     long routedEntries() {
         return routedEntries.sum();
@@ -1756,6 +1854,10 @@ public final class TopicDelayRouter implements AutoCloseable {
 
         synchronized long firstBucketTs() {
             return index.isEmpty() ? Long.MAX_VALUE : index.firstLongKey();
+        }
+
+        synchronized boolean hasPendingEntries() {
+            return !index.isEmpty();
         }
 
         synchronized void beginAppend() {

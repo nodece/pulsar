@@ -105,8 +105,8 @@ import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
-import org.apache.pulsar.broker.delayed.routing.TopicDelayRouter;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.delayed.routing.TopicDelayRouter;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateDataConflictResolver;
 import org.apache.pulsar.broker.namespace.NamespaceService;
@@ -2139,11 +2139,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         }
 
         // Unload semantics: the delay-routing buckets, their registry and the checkpoints stay in
-        // place for the next owner to recover; only the router itself is torn down.
+        // place for the next owner to recover; only the router itself is torn down. Wait (bounded)
+        // for an in-flight drain round so its rewrites and checkpoint land before the unload.
         TopicDelayRouter router = delayRouter;
         if (router != null) {
             delayRouter = null;
-            router.close();
+            futures.add(router.closeAsync(brokerService.pulsar().getConfiguration()
+                    .getDelayedDeliveryWriteRoutingUnloadTimeoutMillis()));
         }
 
         futures.add(transactionBuffer.closeAsync());
@@ -3534,7 +3536,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 ignored -> new ReplicatorStatsImpl()));
 
         stats.storageSize = ledger.getTotalSize();
-        stats.backlogSize = ledger.getEstimatedBacklogSize();
+        stats.backlogSize = getBacklogSize();
         stats.deduplicationStatus = messageDeduplication.getStatus().toString();
         stats.topicEpoch = topicEpoch.orElse(null);
         stats.ownerBroker = brokerService.pulsar().getBrokerId();
@@ -3899,10 +3901,21 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     public long getBacklogSize() {
-        return ledger.getEstimatedBacklogSize();
+        // Pending delayed messages are not in the business ledger yet, but they belong to the
+        // topic's backlog: count them so quota enforcement sees them before they are due.
+        TopicDelayRouter router = delayRouter;
+        long pendingDelayed = router == null ? 0 : router.getPendingDelayedBytes();
+        return ledger.getEstimatedBacklogSize() + pendingDelayed;
     }
 
     public boolean isActive(InactiveTopicDeleteMode deleteMode) {
+        // Pending delayed messages are stored outside the business ledger and are invisible to the
+        // subscription backlog: a topic still holding them must not be collected, or they would be
+        // lost. (Topics without a router have no delay storage to protect.)
+        TopicDelayRouter router = delayRouter;
+        if (router != null && router.hasPendingDelayedEntries()) {
+            return true;
+        }
         switch (deleteMode) {
             case delete_when_no_subscriptions:
                 if (!subscriptions.isEmpty()) {

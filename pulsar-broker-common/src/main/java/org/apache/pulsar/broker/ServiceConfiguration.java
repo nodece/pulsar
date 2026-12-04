@@ -472,6 +472,13 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + " the checkpoint ledger, in milliseconds (experimental).")
     private long delayedDeliveryWriteRoutingCheckpointIntervalMillis = 1000;
 
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum time in milliseconds to wait for an in-flight delay-routing drain round"
+                    + " on topic unload, so its rewrites and checkpoint land before the next owner"
+                    + " takes over. A timed-out round is abandoned and the new owner re-delivers its"
+                    + " entries (bounded by one checkpoint interval) (experimental).")
+    private long delayedDeliveryWriteRoutingUnloadTimeoutMillis = 5000;
+
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
             Class name of the factory that implements the delayed deliver tracker.
