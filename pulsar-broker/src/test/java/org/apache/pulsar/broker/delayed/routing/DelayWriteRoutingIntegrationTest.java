@@ -1,0 +1,156 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pulsar.broker.delayed.routing;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.ManagedLedger;
+import org.apache.pulsar.broker.service.BrokerTestBase;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.Producer;
+import org.awaitility.Awaitility;
+import org.testng.annotations.AfterClass;
+import org.testng.annotations.BeforeClass;
+import org.testng.annotations.Test;
+
+/**
+ * End-to-end coverage of the delay write-routing path on a real broker: a delayed message is
+ * routed into the delay storage instead of the business ledger, then rewritten to the business
+ * ledger when due and delivered to the consumer.
+ */
+@Test(groups = "broker")
+public class DelayWriteRoutingIntegrationTest extends BrokerTestBase {
+
+    @BeforeClass(alwaysRun = true)
+    @Override
+    protected void setup() throws Exception {
+        conf.setDelayedDeliveryEnabled(true);
+        conf.setDelayedDeliveryWriteRoutingEnabled(true);
+        conf.setDelayedDeliveryTickTimeMillis(100);
+        // Small enough to force chunking in the chunked-delayed-message test.
+        conf.setMaxMessageSize(64 * 1024);
+        baseSetup();
+    }
+
+    @AfterClass(alwaysRun = true)
+    @Override
+    protected void cleanup() throws Exception {
+        internalCleanup();
+    }
+
+    @Test(timeOut = 30000)
+    public void routesDelayedMessageIntoDelayStorageThenRewritesAtDue() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscribe();
+
+        long deliverAt = System.currentTimeMillis() + 1500;
+        producer.newMessage().deliverAt(deliverAt)
+                .value("hello".getBytes(StandardCharsets.UTF_8)).send();
+
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topic).get(10, TimeUnit.SECONDS).orElseThrow();
+        ManagedLedger businessLedger = persistentTopic.getManagedLedger();
+        // The delayed message went to the delay storage: the registry exists, the business
+        // ledger is still empty.
+        assertThat(businessLedger.getProperties()).containsKey(TopicDelayRouter.REGISTRY_PROPERTY);
+        assertThat(businessLedger.getNumberOfEntries()).isZero();
+
+        // Never delivered early, delivered once due.
+        assertThat(consumer.receive(500, TimeUnit.MILLISECONDS)).isNull();
+        Message<byte[]> received = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        assertThat(new String(received.getValue(), StandardCharsets.UTF_8)).isEqualTo("hello");
+        consumer.acknowledge(received);
+
+        // The rewrite appended exactly the message body to the business ledger.
+        assertThat(businessLedger.getNumberOfEntries()).isEqualTo(1);
+    }
+
+    @Test(timeOut = 30000)
+    public void chunkedDelayedMessageStaysOnTheNativePath() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topic)
+                .enableBatching(false)
+                .enableChunking(true)
+                .create();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscribe();
+
+        byte[] payload = new byte[200 * 1024];
+        Arrays.fill(payload, (byte) 'x');
+        long deliverAt = System.currentTimeMillis() + 1500;
+        producer.newMessage().deliverAt(deliverAt).value(payload).send();
+
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topic).get(10, TimeUnit.SECONDS).orElseThrow();
+        // Chunked delayed messages are not routed into the delay storage.
+        assertThat(persistentTopic.getManagedLedger().getProperties())
+                .doesNotContainKey(TopicDelayRouter.REGISTRY_PROPERTY);
+
+        Message<byte[]> received = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        assertThat(received.getValue()).isEqualTo(payload);
+    }
+
+    @Test(timeOut = 30000)
+    public void truncateClearsPendingDelayedMessages() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscribe();
+
+        long deliverAt = System.currentTimeMillis() + 5000;
+        producer.newMessage().deliverAt(deliverAt)
+                .value("gone".getBytes(StandardCharsets.UTF_8)).send();
+
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topic).get(10, TimeUnit.SECONDS).orElseThrow();
+        ManagedLedger businessLedger = persistentTopic.getManagedLedger();
+        assertThat(businessLedger.getProperties()).containsKey(TopicDelayRouter.REGISTRY_PROPERTY);
+
+        admin.topics().truncate(topic);
+
+        // The delay storage is cleared and its registry reset before the business ledger truncate.
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(businessLedger.getProperties().get(TopicDelayRouter.REGISTRY_PROPERTY))
+                        .isEqualTo(TopicDelayRouter.Registry.INITIAL));
+        // The pending delayed message must never surface, even past its original due time.
+        assertThat(consumer.receive(7000, TimeUnit.MILLISECONDS)).isNull();
+    }
+}
