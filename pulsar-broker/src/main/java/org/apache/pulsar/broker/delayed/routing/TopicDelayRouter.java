@@ -1495,6 +1495,9 @@ public final class TopicDelayRouter implements AutoCloseable {
             releaseEntries(prefetched);
             prefetched.clear();
             prefetchGeneration++;
+            // Abandon the marker so a read that never lands cannot disable prefetching forever;
+            // a late result is dropped by the generation check in completePrefetch.
+            prefetchInFlight = null;
         }
     }
 
