@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.delayed;
 
 import com.google.common.annotations.Beta;
+import io.netty.util.Timer;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherMultipleConsumers;
@@ -59,6 +60,17 @@ public interface DelayedDeliveryTrackerFactory extends AutoCloseable {
         } catch (Throwable t) {
             return FutureUtil.failedFuture(t);
         }
+    }
+
+    /**
+     * Returns the per-broker timer wheel that drives delayed-delivery deadlines, so other
+     * components can share it instead of allocating their own thread. The factory keeps ownership:
+     * the wheel is stopped when the factory is closed.
+     *
+     * @return the shared timer, or {@code null} when the implementation does not expose one
+     */
+    default Timer getTimer() {
+        return null;
     }
 
     /**

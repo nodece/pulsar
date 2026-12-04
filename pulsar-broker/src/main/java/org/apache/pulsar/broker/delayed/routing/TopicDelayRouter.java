@@ -21,6 +21,8 @@ package org.apache.pulsar.broker.delayed.routing;
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.util.Timeout;
+import io.netty.util.Timer;
 import it.unimi.dsi.fastutil.longs.Long2ObjectRBTreeMap;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -35,7 +37,6 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -241,8 +242,9 @@ public final class TopicDelayRouter implements AutoCloseable {
     /** Marker that prefixes a dedup record in the checkpoint ledger (watermarks stay 16 raw bytes). */
     private static final byte DEDUP_RECORD_MARKER = (byte) 0xFF;
 
+    private final Timer hostTimer;
     private final Object timerLock = new Object();
-    private ScheduledFuture<?> armedTimer;         // Guarded by timerLock
+    private Timeout armedTimer;                    // Guarded by timerLock
     private long currentTarget = Long.MAX_VALUE;   // Guarded by timerLock
     private long lastFireAt;                       // Guarded by timerLock
     private long timerGeneration;                  // Guarded by timerLock
@@ -289,8 +291,9 @@ public final class TopicDelayRouter implements AutoCloseable {
     static final String METRIC_WATERMARK_STALL_AGE_MS = "pulsar_delay_watermark_stall_age_ms";
     static final String METRIC_COMPACTION_EVENTS = "pulsar_delay_compaction_events_total";
 
-    public TopicDelayRouter(PersistentTopic topic, PulsarService pulsar) {
+    public TopicDelayRouter(PersistentTopic topic, PulsarService pulsar, Timer hostTimer) {
         this.topic = topic;
+        this.hostTimer = hostTimer;
         this.businessLedger = topic.getManagedLedger();
         this.mlFactory = pulsar.getDefaultManagedLedgerFactory();
         this.bookKeeper = pulsar.getBookKeeperClient();
@@ -627,7 +630,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                 if (target == currentTarget || currentTarget < target) {
                     return;
                 }
-                armedTimer.cancel(false);
+                armedTimer.cancel();
             }
             if (target == Long.MAX_VALUE) {
                 currentTarget = Long.MAX_VALUE;
@@ -639,8 +642,15 @@ public final class TopicDelayRouter implements AutoCloseable {
             long tickFloor = Math.max(0, lastFireAt + tickTimeMillis - now);
             currentTarget = target;
             long generation = ++timerGeneration;
-            armedTimer = executor.schedule(() -> onTimer(generation),
-                    Math.max(dueDelay, tickFloor), TimeUnit.MILLISECONDS);
+            try {
+                // The wheel is shared broker-wide and fires on its own thread, so a long-delay
+                // deadline no longer parks a task on the broker executor queue.
+                armedTimer = hostTimer.newTimeout(timeout -> onTimer(generation),
+                        Math.max(dueDelay, tickFloor), TimeUnit.MILLISECONDS);
+            } catch (IllegalStateException ex) {
+                // The broker stopped the shared wheel during shutdown; stop re-arming.
+                armedTimer = null;
+            }
         }
     }
 
@@ -2140,7 +2150,7 @@ public final class TopicDelayRouter implements AutoCloseable {
     private void cancelTimerLocked() {
         synchronized (timerLock) {
             if (armedTimer != null) {
-                armedTimer.cancel(false);
+                armedTimer.cancel();
                 armedTimer = null;
             }
             currentTarget = Long.MAX_VALUE;

@@ -75,6 +75,11 @@ public class InMemoryDelayedDeliveryTrackerFactory implements DelayedDeliveryTra
     }
 
     @Override
+    public Timer getTimer() {
+        return timer;
+    }
+
+    @Override
     public void close() {
         if (timer != null) {
             timer.stop();

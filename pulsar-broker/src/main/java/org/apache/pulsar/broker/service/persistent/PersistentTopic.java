@@ -33,6 +33,7 @@ import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Multimap;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
+import io.netty.util.Timer;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -5902,7 +5903,20 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             synchronized (this) {
                 if (delayRouter == null && !delayRouterInitFailed) {
                     try {
-                        TopicDelayRouter router = new TopicDelayRouter(this, brokerService.pulsar());
+                        DelayedDeliveryTrackerFactory trackerFactory =
+                                brokerService.getDelayedDeliveryTrackerFactory();
+                        Timer hostTimer = trackerFactory == null ? null : trackerFactory.getTimer();
+                        if (hostTimer == null) {
+                            // The router shares the broker's delayed-delivery wheel; without it
+                            // there is nothing to arm, so keep the native delayed path instead.
+                            delayRouterInitFailed = true;
+                            log.warn()
+                                    .attr("topic", topic)
+                                    .log("Delayed delivery factory does not expose a timer;"
+                                            + " delayed messages use the regular in-ledger tracking");
+                            return;
+                        }
+                        TopicDelayRouter router = new TopicDelayRouter(this, brokerService.pulsar(), hostTimer);
                         router.start();
                         this.hasDelayStorage = true;
                         this.delayRouter = router;

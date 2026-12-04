@@ -29,6 +29,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.util.HashedWheelTimer;
+import io.netty.util.Timer;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -95,6 +98,7 @@ public class TopicDelayRouterTest {
     private final AtomicLong checkpointIds = new AtomicLong(100);
 
     private ScheduledExecutorService executor;
+    private Timer hostTimer;
     private ManagedLedgerFactory factory;
     private ManagedLedger businessLedger;
     private List<byte[]> businessEntries;
@@ -116,6 +120,8 @@ public class TopicDelayRouterTest {
         compactionMinAliveRatio = 0.10;
         maxInMemoryIndexEntries = 500_000;
         executor = Executors.newSingleThreadScheduledExecutor();
+        hostTimer = new HashedWheelTimer(new DefaultThreadFactory("test-delay-wheel"), 100,
+                TimeUnit.MILLISECONDS);
 
         factory = mock(ManagedLedgerFactory.class);
         doAnswer(inv -> {
@@ -157,13 +163,14 @@ public class TopicDelayRouterTest {
         when(topic.getName()).thenReturn(TOPIC_NAME);
         when(topic.getManagedLedger()).thenReturn(businessLedger);
 
-        router = new TopicDelayRouter(topic, pulsar);
+        router = new TopicDelayRouter(topic, pulsar, hostTimer);
         router.start();
     }
 
     @AfterMethod
     void tearDown() {
         router.close();
+        hostTimer.stop();
         executor.shutdownNow();
     }
 
@@ -722,14 +729,23 @@ public class TopicDelayRouterTest {
     // ---------------------------------------------------------------------------------------------
 
     private TopicDelayRouter newRouter() {
-        return newRouter(executor);
+        return newRouter(executor, false, hostTimer);
     }
 
+    /**
+     * Tests that hand a mock executor drive the rewrite rounds manually; give the router a timer
+     * that never fires so background retries do not interleave with the assertions.
+     */
     private TopicDelayRouter newRouter(ScheduledExecutorService routerExecutor) {
-        return newRouter(routerExecutor, false);
+        return newRouter(routerExecutor, false, mock(Timer.class));
     }
 
     private TopicDelayRouter newRouter(ScheduledExecutorService routerExecutor, boolean dedupEnabled) {
+        return newRouter(routerExecutor, dedupEnabled, mock(Timer.class));
+    }
+
+    private TopicDelayRouter newRouter(ScheduledExecutorService routerExecutor, boolean dedupEnabled,
+                                       Timer timer) {
         BookKeeper bookKeeper = mockBookKeeper();
         PulsarService pulsar = mock(PulsarService.class);
         when(pulsar.getDefaultManagedLedgerFactory()).thenReturn(factory);
@@ -740,7 +756,7 @@ public class TopicDelayRouterTest {
         when(topic.getName()).thenReturn(TOPIC_NAME);
         when(topic.getManagedLedger()).thenReturn(businessLedger);
         when(topic.isDeduplicationEnabled()).thenReturn(dedupEnabled);
-        return new TopicDelayRouter(topic, pulsar);
+        return new TopicDelayRouter(topic, pulsar, timer);
     }
 
     private ServiceConfiguration serviceConfig() {
