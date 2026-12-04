@@ -486,6 +486,12 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + " disable compaction (experimental).")
     private double delayedDeliveryWriteRoutingCompactionMinAliveRatio = 0.10;
 
+    @FieldContext(category = "delayedDelivery",
+            doc = "Soft cap on the number of entries kept in the in-memory delay-routing index."
+                    + " Sealed buckets that are not due are evicted to their bucket ledger (the"
+                    + " durable index source) and scanned back on demand when they approach due."
+                    + " Set to 0 to keep every index resident (experimental).")
+    private int delayedDeliveryWriteRoutingMaxInMemoryIndexEntries = 500_000;
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
             Class name of the factory that implements the delayed deliver tracker.

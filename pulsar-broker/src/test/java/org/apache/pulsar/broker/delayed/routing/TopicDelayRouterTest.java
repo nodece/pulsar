@@ -101,6 +101,8 @@ public class TopicDelayRouterTest {
     private TopicDelayRouter router;
     /** Overridable compaction threshold; routers built after a test sets it inherit the value. */
     private double compactionMinAliveRatio = 0.10;
+    /** Overridable in-memory index cap; routers built after a test sets it inherit the value. */
+    private int maxInMemoryIndexEntries = 500_000;
 
     @BeforeMethod
     void setUp() throws Exception {
@@ -112,6 +114,7 @@ public class TopicDelayRouterTest {
         checkpointStore.clear();
         checkpointIds.set(100);
         compactionMinAliveRatio = 0.10;
+        maxInMemoryIndexEntries = 500_000;
         executor = Executors.newSingleThreadScheduledExecutor();
 
         factory = mock(ManagedLedgerFactory.class);
@@ -426,6 +429,82 @@ public class TopicDelayRouterTest {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // Cold (spilled) index: metadata-only recovery and lazy load
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    public void restoresSpilledSealedBucketsColdAndScansThemWhenDue() throws Exception {
+        long deliverAt = System.currentTimeMillis() + 1500;
+        byte[] entry = framedDelayed(deliverAt, "cold");
+        mlStore.put(bucketName(1), new CopyOnWriteArrayList<>(List.of(entry)));
+        // A spilled bucket carries its index bounds/bytes in the registry: recovery must not scan.
+        mlProperties.get("business").put(TopicDelayRouter.REGISTRY_PROPERTY,
+                "active=-1;sealed=1;ckpt=-1;meta=1:" + deliverAt + ":" + deliverAt + ":"
+                        + entry.length);
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+
+        // Recovered metadata-only: no index in memory, the estimate is still accounted pending.
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+        assertThat(recovered.genTopicMetricMap().get(TopicDelayRouter.METRIC_BUCKET_COLD).value)
+                .isEqualTo(1);
+        assertThat(recovered.genTopicMetricMap()
+                .get(TopicDelayRouter.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isZero();
+        assertThat(recovered.getPendingDelayedBytes()).isEqualTo(entry.length);
+        assertThat(recovered.hasPendingDelayedEntries()).isTrue();
+
+        // Once the first key comes due the bucket is scanned back and delivered.
+        ArgumentCaptor<ByteBuf> bodies = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(8000)).asyncAddEntry(bodies.capture(), any(), any());
+        assertThat(payloadOf(bodies.getValue())).isEqualTo("cold");
+        recovered.close();
+    }
+
+    @Test
+    public void evictsSealedIndexUnderTheMemoryCap() throws Exception {
+        maxInMemoryIndexEntries = 2;
+        ScheduledExecutorService silent = mock(ScheduledExecutorService.class);
+        TopicDelayRouter local = newRouter(silent);
+        local.overrideBucketMaxEntriesForTest(2);
+        long deliverAt = System.currentTimeMillis() + 60_000;
+        // Sequential appends: the second seals bucket 1, the third opens bucket 2.
+        local.append(deliverAt, payload("a")).get(5, TimeUnit.SECONDS);
+        local.append(deliverAt, payload("b")).get(5, TimeUnit.SECONDS);
+        local.append(deliverAt, payload("c")).get(5, TimeUnit.SECONDS);
+        Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
+                mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY)
+                        .contains("sealed=1"));
+
+        // 3 resident entries over a cap of 2: the oldest sealed, not-yet-due bucket is spilled.
+        local.rewriteDue().get(5, TimeUnit.SECONDS);
+
+        Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
+                local.genTopicMetricMap().get(TopicDelayRouter.METRIC_BUCKET_COLD).value == 1);
+        assertThat(local.genTopicMetricMap()
+                .get(TopicDelayRouter.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isEqualTo(1);
+        // The cold estimate is durable so a crash neither loses nor double-counts the backlog.
+        assertThat(mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY))
+                .contains("meta=1:");
+        long storedBytes = mlStore.get(bucketName(1)).stream().mapToLong(a -> a.length).sum()
+                + mlStore.get(bucketName(2)).stream().mapToLong(a -> a.length).sum();
+        assertThat(local.getPendingDelayedBytes()).isEqualTo(storedBytes);
+        local.close();
+    }
+
+    @Test
+    public void registryRoundTripsSpilledIndexMetadata() {
+        TopicDelayRouter.Registry parsed = TopicDelayRouter.Registry.parse(
+                "active=-1;sealed=1,2;ckpt=7;meta=1:100:200:300,2:400:500:600");
+        assertThat(parsed.sealedMeta.get(1L)).containsExactly(100, 200, 300);
+        assertThat(TopicDelayRouter.Registry.parse(parsed.encode()).sealedMeta.get(2L))
+                .containsExactly(400, 500, 600);
+        // The initial state still encodes without the optional meta section.
+        assertThat(TopicDelayRouter.Registry.parse(TopicDelayRouter.Registry.INITIAL).encode())
+                .isEqualTo(TopicDelayRouter.Registry.INITIAL);
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Lifecycle
     // ---------------------------------------------------------------------------------------------
 
@@ -671,6 +750,7 @@ public class TopicDelayRouterTest {
         config.setManagedLedgerDefaultAckQuorum(1);
         config.setDelayedDeliveryTickTimeMillis(100);
         config.setDelayedDeliveryWriteRoutingCompactionMinAliveRatio(compactionMinAliveRatio);
+        config.setDelayedDeliveryWriteRoutingMaxInMemoryIndexEntries(maxInMemoryIndexEntries);
         return config;
     }
 
