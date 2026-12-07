@@ -509,6 +509,7 @@ public class BrokerService implements Closeable {
 
         this.delayedDeliveryTrackerFactory = DelayedDeliveryTrackerLoader
                 .loadDelayedDeliveryTrackerFactory(pulsar);
+        validateDelayedDeliveryWriteRouting(pulsar.getConfiguration(), delayedDeliveryTrackerFactory);
 
         this.defaultServerBootstrap = defaultServerBootstrap();
 
@@ -4428,6 +4429,24 @@ public class BrokerService implements Closeable {
 
     public DelayedDeliveryTrackerFactory getDelayedDeliveryTrackerFactory() {
         return delayedDeliveryTrackerFactory;
+    }
+
+    /**
+     * Fails broker startup when delayed-delivery write routing is enabled but the configured
+     * tracker factory does not expose the shared timer the router arms its due wake-ups on.
+     * Otherwise every topic would silently fall back to the native in-ledger tracking while the
+     * operator believes the delay storage is in use.
+     */
+    @VisibleForTesting
+    static void validateDelayedDeliveryWriteRouting(ServiceConfiguration config,
+            DelayedDeliveryTrackerFactory factory) {
+        if (config.isDelayedDeliveryWriteRoutingEnabled() && factory.getTimer() == null) {
+            throw new IllegalStateException("Invalid broker configuration: "
+                    + "delayedDeliveryWriteRoutingEnabled=true but delayedDeliveryTrackerFactoryClassName="
+                    + config.getDelayedDeliveryTrackerFactoryClassName()
+                    + " does not expose a shared timer through DelayedDeliveryTrackerFactory#getTimer();"
+                    + " use a factory that exposes one or disable delayedDeliveryWriteRoutingEnabled");
+        }
     }
 
     public List<String> getDynamicConfiguration() {
