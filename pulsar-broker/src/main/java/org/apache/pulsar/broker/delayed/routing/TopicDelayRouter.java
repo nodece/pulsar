@@ -66,6 +66,7 @@ import org.apache.pulsar.common.policies.data.stats.TopicMetricBean;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.LongBitmap;
+import org.apache.pulsar.common.util.collections.LongBitmaps;
 
 /**
  * Routes delayed messages into a dedicated per-bucket ManagedLedger storage at write time and
@@ -82,8 +83,9 @@ import org.apache.pulsar.common.util.collections.LongBitmap;
  * ledgers in one step). No cursors are created and mark-delete is never advanced: trimming never
  * triggers and deletion stays 100% explicit.</li>
  * <li><b>Index</b>: a 512ms time-bucketed bitmap copied from {@code InMemoryDelayedDeliveryTracker}
- * — {@code bucketTs -> delayLedgerId -> entryId bitmap}, strict round-up (never early). The index
- * is in-memory only in this phase; recovery rebuilds it by scanning the bucket.</li>
+ * — {@code bucketTs -> delayLedgerId -> entryId bitmap}, strict round-up (never early). It lives in
+ * memory; a sealed bucket persists it as a marked entry in its own ledger (the index snapshot), so
+ * recovery decodes it instead of scanning the bucket, while a bucket without one is scanned.</li>
  * <li><b>Timer</b>: exact next-due one-shot modeled on
  * {@code AbstractDelayedDeliveryTracker.updateTimer()}.</li>
  * <li><b>Drain</b>: pops whole 512ms buckets (buckets are enumerated in {@code (bucketTs, seq)}
@@ -97,8 +99,8 @@ import org.apache.pulsar.common.util.collections.LongBitmap;
  *
  * <p>Cold sealed buckets are spilled and lazily re-scanned when they approach due (bucket-level
  * lazy loading), and a sealed bucket whose live tail is small is compacted into a fresh bucket.
- * Deferred by design (follow-up phases, see the design doc): segment-level index persistence and
- * lazy loading, far-future dormancy, and read-amplification (sorting) upgrades.
+ * Deferred by design (follow-up phases, see the design doc): segmented (lazy-segment) snapshot
+ * loading, far-future dormancy, and read-amplification (sorting) upgrades.
  */
 @CustomLog
 public final class TopicDelayRouter implements AutoCloseable {
@@ -257,6 +259,15 @@ public final class TopicDelayRouter implements AutoCloseable {
     private static final byte DEDUP_RECORD_MARKER = (byte) 0xFF;
 
     /**
+     * Marker that prefixes an index-snapshot entry in a bucket ledger. A real frame starts with an
+     * 8-byte deliverAt epoch-millis whose top byte is 0 for every realistic date, so 0xF0 is safe.
+     */
+    static final byte SNAPSHOT_MARKER = (byte) 0xF0;
+
+    /** Snapshot entry format version written by {@link #buildSnapshotEntry}. */
+    static final int SNAPSHOT_VERSION = 1;
+
+    /**
      * Read-ahead cache: entries of the earliest due key read before the drain pops them. Guarded
      * by {@link #prefetchLock}; the drain moves entries out of the cache when it pops them.
      */
@@ -397,18 +408,28 @@ public final class TopicDelayRouter implements AutoCloseable {
                 long drainedThrough = watermarks.getOrDefault(seq, 0L);
                 boolean sealed = registry.sealed.contains(seq);
                 long[] meta = registry.sealedMeta.get(seq);
+                long[] snapshot = sealed ? registry.snapshots.get(seq) : null;
                 opens.add(openBucket(seq).thenCompose(bucket -> {
                     buckets.put(seq, bucket);
                     bucket.drainedThroughBucketTs = drainedThrough;
                     bucket.sealed = sealed;
                     stats.bucketRecovered();
+                    if (snapshot != null) {
+                        bucket.restoreSnapshotRef(snapshot[0], snapshot[1]);
+                    }
                     if (sealed && meta != null) {
                         // The index was spilled to the bucket ledger before the unload. Keep it
-                        // cold (metadata only) and scan it lazily once it approaches due, so
-                        // recovery of a topic with many far-future buckets stays cheap.
+                        // cold (metadata only) and load it lazily once it approaches due, from
+                        // the snapshot when one exists, so recovery of a topic with many
+                        // far-future buckets stays cheap.
                         bucket.restoreCold(meta[0], meta[1], meta[2]);
                         pendingDelayedBytes.addAndGet(meta[2]);
                         return CompletableFuture.completedFuture(null);
+                    }
+                    if (snapshot != null) {
+                        // Decode the persisted index (falling back to a full scan) instead of
+                        // re-reading every bucket entry.
+                        return loadSnapshotIndex(bucket, drainedThrough);
                     }
                     return scanBucket(bucket, drainedThrough);
                 }));
@@ -419,7 +440,10 @@ public final class TopicDelayRouter implements AutoCloseable {
                 closeRecoveredBuckets();
                 return;
             }
-            activeSeq = registry.activeSeq;
+            // A registry written before the seal cleared its active pointer (or a seal racing the
+            // crash) can list the sealed bucket as active too: never let it accept an append
+            // again, since a snapshot freezes such a bucket for good.
+            activeSeq = registry.sealed.contains(registry.activeSeq) ? -1 : registry.activeSeq;
             nextBucketSeq.set(registry.allBuckets().stream().max(Long::compareTo).orElse(0L));
             checkpointLedgerId = registry.checkpointLedgerId;
             long floor = Long.MAX_VALUE;
@@ -562,13 +586,18 @@ public final class TopicDelayRouter implements AutoCloseable {
                 });
     }
 
-    /** Indexes one scanned entry unless its bucket key is covered by the drain watermark. */
+    /** Indexes one scanned entry unless it is a snapshot or its key is covered by the watermark. */
     private void indexScannedEntry(DelayBucket bucket, Entry entry, long drainedThrough) {
         ByteBuf buf = entry.getDataBuffer();
         int length = buf.readableBytes();
+        // A snapshot entry compacts the very index this scan is rebuilding: it describes entries
+        // that are also in the ledger and is never a delayed message.
+        if (length < Long.BYTES || buf.getByte(buf.readerIndex()) == SNAPSHOT_MARKER) {
+            return;
+        }
         long deliverAt = buf.readLong();
         if (DelayBucket.roundUp(deliverAt) > drainedThrough) {
-            bucket.addIndex(deliverAt, entry.getLedgerId(), entry.getEntryId());
+            bucket.addIndex(deliverAt, entry.getLedgerId(), entry.getEntryId(), length);
             bucket.addPendingBytes(length);
             pendingDelayedBytes.addAndGet(length);
         }
@@ -602,7 +631,12 @@ public final class TopicDelayRouter implements AutoCloseable {
             bucket.maxDeliverAt = Long.MIN_VALUE;
         }
         pendingDelayedBytes.addAndGet(-estimate);
-        scanBucket(bucket, bucket.drainedThroughBucketTs).whenComplete((__, ex) -> {
+        // Prefer the persisted snapshot: it decodes the index in one read instead of scanning
+        // every bucket entry back.
+        CompletableFuture<Void> load = bucket.snapshotEntryId() >= 0
+                ? loadSnapshotIndex(bucket, bucket.drainedThroughBucketTs)
+                : scanBucket(bucket, bucket.drainedThroughBucketTs);
+        load.whenComplete((__, ex) -> {
             if (ex == null) {
                 synchronized (bucket) {
                     bucket.indexLoaded = true;
@@ -614,7 +648,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             long partial;
             synchronized (bucket) {
                 partial = bucket.pendingBytes;
-                bucket.index.clear();
+                bucket.resetIndex();
                 bucket.pendingBytes = estimate;
                 bucket.pendingFirstTs = estimateFirst;
                 bucket.pendingLoad = null;
@@ -872,7 +906,8 @@ public final class TopicDelayRouter implements AutoCloseable {
         }
         return added
                 .thenApply(position -> {
-                    bucket.addIndex(deliverAt, position.getLedgerId(), position.getEntryId());
+                    bucket.addIndex(deliverAt, position.getLedgerId(), position.getEntryId(),
+                            framed.readableBytes());
                     bucket.addPendingBytes(framed.readableBytes());
                     pendingDelayedBytes.addAndGet(framed.readableBytes());
                     stats.messageRouted(framed.readableBytes());
@@ -890,6 +925,11 @@ public final class TopicDelayRouter implements AutoCloseable {
                         }
                     } finally {
                         bucket.endAppend();
+                    }
+                    if (ex == null) {
+                        // A seal may have happened just now: persist this bucket's index while it
+                        // is still loaded and no append is in flight.
+                        maybeSnapshot(bucket);
                     }
                 })
                 .thenApply(position -> new long[]{position.getLedgerId(), position.getEntryId()});
@@ -1014,10 +1054,16 @@ public final class TopicDelayRouter implements AutoCloseable {
                 .sorted(Comparator.comparingLong((DelayBucket b) -> b.firstBucketTs())
                         .thenComparingLong(b -> b.seq))
                 .forEach(bucket -> {
-                    if (bucket.compacting || bucket.evictionPending) {
+                    if (bucket.sealed) {
+                        // Persist the index while the bucket is quiescent and loaded, so a restart
+                        // decodes it instead of re-scanning the bucket ledger.
+                        maybeSnapshot(bucket);
+                    }
+                    if (bucket.compacting || bucket.evictionPending || bucket.snapshotPending) {
                         // A compaction has frozen this bucket (its remaining entries move to the
-                        // target); an eviction is spilling its index to the bucket ledger. Either
-                        // way it must not be drained until the transition completes.
+                        // target); an eviction is spilling its index to the bucket ledger; a
+                        // snapshot is capturing it. Every transition must complete before the
+                        // bucket can be drained.
                         floor.accumulateAndGet(bucket.firstBucketTs(), Math::min);
                         return;
                     }
@@ -1091,6 +1137,9 @@ public final class TopicDelayRouter implements AutoCloseable {
                 }
             }
             fullyDrainedThrough = lastFullKey;
+            // Popped entries have left the index but may re-enter it if their rewrite fails; a
+            // snapshot must not be taken across that gap, or it would omit them.
+            bucket.beginPops(popped.size());
         }
 
         if (popped.isEmpty()) {
@@ -1103,9 +1152,24 @@ public final class TopicDelayRouter implements AutoCloseable {
             return CompletableFuture.completedFuture(null);
         }
 
-        List<CompletableFuture<Void>> writes = bucket.ledger.supportsReadEntriesRange()
-                ? coalescedWrites(bucket, popped)
-                : perEntryWrites(bucket, popped);
+        List<CompletableFuture<Void>> writes;
+        try {
+            writes = bucket.ledger.supportsReadEntriesRange()
+                    ? coalescedWrites(bucket, popped)
+                    : perEntryWrites(bucket, popped);
+        } catch (Throwable t) {
+            // A synchronous read submission failure skips the settle stage below: put the popped
+            // entries back and release the pop count here, or the index loses them and the bucket
+            // can never be snapshotted or reclaimed.
+            synchronized (bucket) {
+                for (Popped pop : popped) {
+                    bucket.reinsert(pop);
+                }
+                bucket.endPops(popped.size());
+            }
+            floor.accumulateAndGet(cutoff + 1, Math::min);
+            return FutureUtil.failedFuture(t);
+        }
         return CompletableFuture.allOf(writes.toArray(new CompletableFuture[0]))
                 .handle((__, ex) -> null) // failures handled per-entry below
                 .thenCompose(__ -> {
@@ -1129,6 +1193,9 @@ public final class TopicDelayRouter implements AutoCloseable {
                         for (Popped pop : failed) {
                             bucket.reinsert(pop);
                         }
+                        // The pop gap is closed: every popped entry has either been rewritten or
+                        // re-entered the index, so a snapshot can include the bucket again.
+                        bucket.endPops(popped.size());
                         long candidate = watermark == Long.MIN_VALUE
                                 ? bucket.drainedThroughBucketTs
                                 : Math.max(bucket.drainedThroughBucketTs, watermark);
@@ -1188,7 +1255,7 @@ public final class TopicDelayRouter implements AutoCloseable {
         long deliverAt = length >= Long.BYTES ? data.getLong(data.readerIndex()) : 0;
         return stripHeader(entry).thenCompose(this::rewriteToBusinessLedger)
                 .thenRun(() -> {
-                    bucket.addPendingBytes(-length);
+                    bucket.completePending(deliverAt, length);
                     pendingDelayedBytes.addAndGet(-length);
                     if (deliverAt > 0) {
                         stats.recordDeliveryLag(System.currentTimeMillis() - deliverAt);
@@ -1572,6 +1639,171 @@ public final class TopicDelayRouter implements AutoCloseable {
     }
 
     // --------------------------------------------------------------------------------------------
+    // Index snapshot persistence
+    // --------------------------------------------------------------------------------------------
+
+    /**
+     * Persists the in-memory index of a sealed bucket as one marked entry in its own ledger, so
+     * recovery decodes it instead of scanning the bucket ledger. Captured only while the bucket is
+     * quiescent (sealed, loaded, no append, pop or eviction in flight), so the index cannot change
+     * while it is written. The registry records the entry only after its append is durable; a
+     * failed attempt releases the freeze and is retried on a later tick, and a full scan stays
+     * correct in the meantime.
+     */
+    private void maybeSnapshot(DelayBucket bucket) {
+        if (closed.get() || !bucket.beginSnapshot()) {
+            return;
+        }
+        ByteBuf snapshot;
+        try {
+            snapshot = buildSnapshotEntry(bucket);
+        } catch (Throwable t) {
+            bucket.abortSnapshot();
+            log.warn().attr("topic", topic.getName()).attr("bucket", bucket.seq)
+                    .exceptionMessage(t).log("Failed to capture a delay bucket index snapshot");
+            return;
+        }
+        CompletableFuture<Position> added;
+        try {
+            added = addEntry(bucket.ledger, snapshot);
+        } catch (Throwable t) {
+            // The buffer was never handed to the ledger; release it here.
+            snapshot.release();
+            bucket.abortSnapshot();
+            return;
+        }
+        added.whenComplete((position, ex) -> {
+            snapshot.release();
+            if (ex != null) {
+                bucket.abortSnapshot();
+                log.warn().attr("topic", topic.getName()).attr("bucket", bucket.seq)
+                        .exceptionMessage(ex)
+                        .log("Failed to append a delay bucket index snapshot; retrying later");
+                return;
+            }
+            bucket.snapshotWritten(position.getLedgerId(), position.getEntryId());
+            // The entry is durable and the in-memory registry already holds the reference, so a
+            // failed property write is repaired by the usual background retry.
+            updateRegistry(reg -> reg.withSnapshot(bucket.seq, position.getLedgerId(),
+                    position.getEntryId())).exceptionally(__ -> null);
+        });
+    }
+
+    /**
+     * Encodes the bucket index under its freeze: {@code [0xF0][version][keyCount]} then per key
+     * {@code [key][keyBytes][ledgerCount]} and per ledger {@code [ledgerId][bitmapLength][bitmap]}.
+     * The per-key byte total keeps the decoded accounting exact, since the bucket total is the sum
+     * of its keys.
+     */
+    private ByteBuf buildSnapshotEntry(DelayBucket bucket) {
+        synchronized (bucket) {
+            ByteBuf out = Unpooled.buffer();
+            out.writeByte(SNAPSHOT_MARKER);
+            out.writeByte(SNAPSHOT_VERSION);
+            out.writeInt(bucket.index.size());
+            for (var tsEntry : bucket.index.long2ObjectEntrySet()) {
+                long key = tsEntry.getLongKey();
+                Long2ObjectRBTreeMap<LongBitmap> byLedger = tsEntry.getValue();
+                out.writeLong(key);
+                out.writeLong(bucket.keyBytes(key));
+                out.writeInt(byLedger.size());
+                for (var bitmapEntry : byLedger.long2ObjectEntrySet()) {
+                    byte[] bitmap = bitmapEntry.getValue().serialize();
+                    out.writeLong(bitmapEntry.getLongKey());
+                    out.writeInt(bitmap.length);
+                    out.writeBytes(bitmap);
+                }
+            }
+            return out;
+        }
+    }
+
+    /**
+     * Loads a sealed bucket's index from its persisted snapshot and scans the entries that follow
+     * it (normally none: a snapshot is the last append of its bucket). Keys at or below the
+     * checkpoint watermark were drained after the snapshot was taken and are filtered out. On any
+     * failure the partial index is discarded and the bucket is fully rescanned, so an unreadable
+     * snapshot can never lose entries.
+     */
+    private CompletableFuture<Void> loadSnapshotIndex(DelayBucket bucket, long drainedThrough) {
+        long ledgerId = bucket.snapshotLedgerId();
+        long entryId = bucket.snapshotEntryId();
+        return readEntry(bucket.ledger, PositionFactory.create(ledgerId, entryId))
+                .thenCompose(entry -> {
+                    try {
+                        decodeSnapshot(bucket, entry.getDataBuffer(), drainedThrough);
+                    } finally {
+                        entry.release();
+                    }
+                    return scanTail(bucket, ledgerId, entryId, drainedThrough);
+                })
+                .exceptionallyCompose(ex -> {
+                    long partial;
+                    synchronized (bucket) {
+                        partial = bucket.pendingBytes;
+                        bucket.resetIndex();
+                    }
+                    // Bucket.pendingBytes always equals the bytes this bucket added to the global
+                    // counter, so removing it undoes the partial decode exactly.
+                    pendingDelayedBytes.addAndGet(-partial);
+                    if (closed.get()) {
+                        return FutureUtil.failedFuture(ex);
+                    }
+                    log.warn().attr("topic", topic.getName()).attr("bucket", bucket.seq)
+                            .exceptionMessage(ex)
+                            .log("Failed to load a delay bucket index snapshot; rescanning");
+                    return scanBucket(bucket, drainedThrough);
+                });
+    }
+
+    /** Decodes snapshot keys into the bucket index, skipping keys the watermark already covers. */
+    private void decodeSnapshot(DelayBucket bucket, ByteBuf buf, long drainedThrough) {
+        if (buf.readableBytes() < 6 || buf.readByte() != SNAPSHOT_MARKER) {
+            throw new IllegalStateException("Not a delay index snapshot");
+        }
+        int version = buf.readUnsignedByte();
+        if (version != SNAPSHOT_VERSION) {
+            throw new IllegalStateException("Unsupported delay index snapshot version " + version);
+        }
+        int keyCount = buf.readInt();
+        for (int i = 0; i < keyCount; i++) {
+            long key = buf.readLong();
+            long bytes = buf.readLong();
+            int ledgerCount = buf.readInt();
+            Long2ObjectRBTreeMap<LongBitmap> byLedger = new Long2ObjectRBTreeMap<>();
+            for (int j = 0; j < ledgerCount; j++) {
+                long ledgerId = buf.readLong();
+                int length = buf.readInt();
+                byLedger.put(ledgerId, LongBitmaps.deserialize(buf.readSlice(length)));
+            }
+            if (key <= drainedThrough) {
+                continue;
+            }
+            bucket.restoreSnapshotKey(key, byLedger, bytes);
+            pendingDelayedBytes.addAndGet(bytes);
+        }
+    }
+
+    /**
+     * Scans the bucket entries that follow the snapshot entry. A snapshot is always the last
+     * append of its bucket, so this normally reads nothing; it keeps a post-snapshot tail (e.g. a
+     * future segmented format) from being missed.
+     */
+    private CompletableFuture<Void> scanTail(DelayBucket bucket, long snapshotLedgerId,
+            long snapshotEntryId, long drainedThrough) {
+        List<Long> ledgerIds = new ArrayList<>(bucket.ledger.getLedgersInfo().keySet());
+        int idx = ledgerIds.indexOf(snapshotLedgerId);
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        if (idx < 0) {
+            // The referenced ledger is gone (defensive): rescan everything rather than trust it.
+            scanLedgers(bucket, ledgerIds, 0, 0, drainedThrough, done);
+        } else {
+            scanLedgers(bucket, ledgerIds, idx, snapshotEntryId + 1, drainedThrough, done);
+        }
+        return done;
+    }
+
+    // --------------------------------------------------------------------------------------------
     // Index memory cap
     // --------------------------------------------------------------------------------------------
 
@@ -1713,8 +1945,8 @@ public final class TopicDelayRouter implements AutoCloseable {
                     }
                     return added
                             .thenAccept(position -> {
-                                target.addIndex(deliverAt,
-                                        position.getLedgerId(), position.getEntryId());
+                                target.addIndex(deliverAt, position.getLedgerId(),
+                                        position.getEntryId(), length);
                                 target.addPendingBytes(length);
                             })
                             .whenComplete((__, ___) -> framed.release());

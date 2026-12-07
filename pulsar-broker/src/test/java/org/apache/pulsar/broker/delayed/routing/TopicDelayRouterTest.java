@@ -99,6 +99,8 @@ public class TopicDelayRouterTest {
     /** Ledger names whose double reports no ranged-read support (exercises the per-entry path). */
     private final List<String> noRangeReads = new CopyOnWriteArrayList<>();
     private final AtomicLong ledgerIds = new AtomicLong();
+    /** name → ledger id: a reopen of the same managed ledger keeps its id, like the real store. */
+    private final Map<String, Long> ledgerIdByName = new ConcurrentHashMap<>();
 
     /** checkpoint ledger id → records, standing in for the BookKeeper checkpoint ledger. */
     private final Map<Long, List<byte[]>> checkpointStore = new ConcurrentHashMap<>();
@@ -124,6 +126,7 @@ public class TopicDelayRouterTest {
         deletedLedgers.clear();
         noRangeReads.clear();
         ledgerIds.set(0);
+        ledgerIdByName.clear();
         checkpointStore.clear();
         checkpointIds.set(100);
         compactionMinAliveRatio = 0.10;
@@ -576,6 +579,164 @@ public class TopicDelayRouterTest {
         recovered.close();
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Index snapshots: persisted at seal, decoded at recovery
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    public void sealedBucketPersistsIndexSnapshotAndRecoversWithoutScanning() throws Exception {
+        router.overrideBucketMaxEntriesForTest(1);
+        long due = System.currentTimeMillis() + 60_000;
+        long frameBytes = framedDelayed(due, "snapshot").length;
+        assertThat(router.append(due, payload("snapshot")).get(5, TimeUnit.SECONDS)).isNotNull();
+
+        // The seal appended a marked snapshot entry after the frame, and the registry names it.
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY)
+                        .contains("snap=1:"));
+        List<byte[]> store = mlStore.get(bucketName(1));
+        assertThat(store).hasSize(2);
+        assertThat(store.get(1)[0]).isEqualTo(TopicDelayRouter.SNAPSHOT_MARKER);
+
+        router.close();
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+        ManagedLedger bucketLedger = ledgerMocks.get(bucketName(1));
+        // Exactly one read, of the snapshot entry itself: the bucket ledger is never scanned.
+        verify(bucketLedger, times(1)).asyncReadEntry(any(), any(), any());
+        verify(bucketLedger, never()).readEntriesRange(anyLong(), anyLong(), anyLong());
+        // The snapshot entry is metadata, not a delayed message: only the frame is pending.
+        assertThat(recovered.getPendingDelayedBytes()).isEqualTo(frameBytes);
+        recovered.close();
+    }
+
+    @Test
+    public void snapshotRecoverySkipsKeysCoveredByTheCheckpointWatermark() throws Exception {
+        ScheduledExecutorService silent = mock(ScheduledExecutorService.class);
+        TopicDelayRouter local = newRouter(silent);
+        local.overrideBucketMaxEntriesForTest(2);
+        // More than one 512ms key in the past, so its rounded key is due when the round runs.
+        long due = System.currentTimeMillis() - 1000;
+        long later = System.currentTimeMillis() + 1500;
+        long laterBytes = framedDelayed(later, "later").length;
+        local.append(due, payload("done")).get(5, TimeUnit.SECONDS);
+        local.append(later, payload("later")).get(5, TimeUnit.SECONDS); // seals bucket 1
+        assertThat(mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY))
+                .contains("sealed=1").contains("snap=1:");
+
+        local.rewriteDue().get(5, TimeUnit.SECONDS);
+        verify(businessLedger, timeout(3000)).asyncAddEntry(any(ByteBuf.class), any(), any());
+        awaitCheckpointRecorded();
+        local.close();
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+        ManagedLedger bucketLedger = ledgerMocks.get(bucketName(1));
+        verify(bucketLedger, times(1)).asyncReadEntry(any(), any(), any());
+        verify(bucketLedger, never()).readEntriesRange(anyLong(), anyLong(), anyLong());
+        // The delivered key is filtered out by the watermark; only the still-pending key remains.
+        assertThat(recovered.getPendingDelayedBytes()).isEqualTo(laterBytes);
+
+        ArgumentCaptor<ByteBuf> bodies = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(8000).times(2)).asyncAddEntry(bodies.capture(), any(), any());
+        assertThat(bodies.getAllValues()).extracting(this::payloadOf)
+                .containsExactly("done", "later");
+        recovered.close();
+    }
+
+    @Test
+    public void unreadableSnapshotFallsBackToAFullScan() throws Exception {
+        router.overrideBucketMaxEntriesForTest(1);
+        long due = System.currentTimeMillis() + 60_000;
+        long frameBytes = framedDelayed(due, "fallback").length;
+        router.append(due, payload("fallback")).get(5, TimeUnit.SECONDS);
+        router.close();
+
+        List<byte[]> store = mlStore.get(bucketName(1));
+        assertThat(store).hasSize(2);
+        // Corrupt the snapshot version: decoding must fail and the recovery rescan the bucket.
+        byte[] corrupted = store.get(1).clone();
+        corrupted[1] = (byte) 0x7F;
+        store.set(1, corrupted);
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+        ManagedLedger bucketLedger = ledgerMocks.get(bucketName(1));
+        verify(bucketLedger, times(1)).asyncReadEntry(any(), any(), any());
+        verify(bucketLedger, times(1)).readEntriesRange(anyLong(), anyLong(), anyLong());
+        // The scan skips the snapshot entry, so only the frame's bytes are pending.
+        assertThat(recovered.getPendingDelayedBytes()).isEqualTo(frameBytes);
+        recovered.close();
+    }
+
+    @Test
+    public void coldSealedBucketLoadsItsIndexFromTheSnapshotWhenDue() throws Exception {
+        router.overrideBucketMaxEntriesForTest(1);
+        long due = System.currentTimeMillis() + 1500;
+        long frameBytes = framedDelayed(due, "cold-snap").length;
+        router.append(due, payload("cold-snap")).get(5, TimeUnit.SECONDS);
+        String sealedState = mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY);
+        assertThat(sealedState).contains("snap=1:");
+        String snapRef = sealedState.substring(sealedState.indexOf("snap="));
+        router.close();
+
+        // Simulate a spill: the registry keeps the snapshot reference and gains the cold estimate.
+        mlProperties.get("business").put(TopicDelayRouter.REGISTRY_PROPERTY,
+                "active=-1;sealed=1;ckpt=-1;meta=1:" + due + ":" + due + ":" + frameBytes
+                        + ";" + snapRef);
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+        ManagedLedger bucketLedger = ledgerMocks.get(bucketName(1));
+        // Cold: nothing is read until the bucket comes due.
+        verify(bucketLedger, never()).asyncReadEntry(any(), any(), any());
+        verify(bucketLedger, never()).readEntriesRange(anyLong(), anyLong(), anyLong());
+        assertThat(recovered.getPendingDelayedBytes()).isEqualTo(frameBytes);
+
+        // Once due, the lazy load decodes the snapshot (one read) instead of scanning.
+        ArgumentCaptor<ByteBuf> bodies = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(8000)).asyncAddEntry(bodies.capture(), any(), any());
+        assertThat(payloadOf(bodies.getValue())).isEqualTo("cold-snap");
+        // One read of the snapshot for the load, then one ranged read of the due frame itself:
+        // the lazy load never scans the bucket.
+        verify(bucketLedger, times(1)).asyncReadEntry(any(), any(), any());
+        verify(bucketLedger, times(1)).readEntriesRange(anyLong(), anyLong(), anyLong());
+        recovered.close();
+    }
+
+    @Test
+    public void recoveredSealedSnapshotBucketDoesNotBecomeActive() throws Exception {
+        router.overrideBucketMaxEntriesForTest(1);
+        long due = System.currentTimeMillis() + 60_000;
+        router.append(due, payload("original")).get(5, TimeUnit.SECONDS);
+        String state = mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY);
+        assertThat(state).contains("snap=1:");
+        router.close();
+
+        // A pre-fix (or crash-interrupted) registry can list the sealed bucket as active. A
+        // snapshot-bearing bucket rejects every append, so a recovered active pointer would loop.
+        mlProperties.get("business").put(TopicDelayRouter.REGISTRY_PROPERTY,
+                "active=1;" + state.substring(state.indexOf(';') + 1));
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+
+        // The append must complete by opening a fresh bucket, never by looping on the sealed one.
+        assertThat(recovered.append(System.currentTimeMillis() + 60_000, payload("fresh"))
+                .get(5, TimeUnit.SECONDS)).isNotNull();
+        assertThat(mlStore.get(bucketName(2))).isNotEmpty();
+        recovered.close();
+    }
+
     @Test
     public void evictsSealedIndexUnderTheMemoryCap() throws Exception {
         maxInMemoryIndexEntries = 2;
@@ -601,8 +762,13 @@ public class TopicDelayRouterTest {
         // The cold estimate is durable so a crash neither loses nor double-counts the backlog.
         assertThat(mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY))
                 .contains("meta=1:");
-        long storedBytes = mlStore.get(bucketName(1)).stream().mapToLong(a -> a.length).sum()
-                + mlStore.get(bucketName(2)).stream().mapToLong(a -> a.length).sum();
+        // Index snapshots live in the bucket ledgers too, but they are not pending data.
+        long storedBytes = mlStore.get(bucketName(1)).stream()
+                .filter(entry -> entry.length == 0 || entry[0] != TopicDelayRouter.SNAPSHOT_MARKER)
+                .mapToLong(entry -> entry.length).sum()
+                + mlStore.get(bucketName(2)).stream()
+                .filter(entry -> entry.length == 0 || entry[0] != TopicDelayRouter.SNAPSHOT_MARKER)
+                .mapToLong(entry -> entry.length).sum();
         assertThat(local.getPendingDelayedBytes()).isEqualTo(storedBytes);
         local.close();
     }
@@ -617,6 +783,24 @@ public class TopicDelayRouterTest {
         // The initial state still encodes without the optional meta section.
         assertThat(BucketRegistry.parse(BucketRegistry.INITIAL).encode())
                 .isEqualTo(BucketRegistry.INITIAL);
+    }
+
+    @Test
+    public void registryRoundTripsIndexSnapshotReferences() {
+        BucketRegistry parsed = BucketRegistry.parse(
+                "active=-1;sealed=1,2;ckpt=7;snap=1:300:5,2:300:9");
+        assertThat(parsed.snapshots.get(1L)).containsExactly(300, 5);
+        assertThat(BucketRegistry.parse(parsed.encode()).snapshots.get(2L))
+                .containsExactly(300, 9);
+        // A reclaimed bucket takes its snapshot reference with it.
+        assertThat(parsed.withoutBucket(1L).snapshots).doesNotContainKey(1L);
+    }
+
+    @Test
+    public void sealingClearsTheActivePointer() {
+        BucketRegistry sealed = BucketRegistry.parse("active=1;sealed=;ckpt=-1").withSealed(1L);
+        assertThat(sealed.activeSeq).isEqualTo(-1);
+        assertThat(sealed.sealed).containsExactly(1L);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1002,7 +1186,8 @@ public class TopicDelayRouterTest {
 
     /** Builds the managed-ledger double the factory hands out for the given name. */
     private ManagedLedger fakeLedger(String name) {
-        long ledgerId = ledgerIds.incrementAndGet();
+        // Same name, same id across reopens: snapshot references and ledger info must agree.
+        long ledgerId = ledgerIdByName.computeIfAbsent(name, k -> ledgerIds.incrementAndGet());
         List<byte[]> store = mlStore.computeIfAbsent(name, k -> new CopyOnWriteArrayList<>());
         Map<String, String> properties = mlProperties.computeIfAbsent(name, k -> new ConcurrentHashMap<>());
         ManagedLedger ledger = mock(ManagedLedger.class);

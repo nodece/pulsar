@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.delayed.routing;
 
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectRBTreeMap;
 import java.util.concurrent.CompletableFuture;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -41,6 +42,8 @@ final class DelayBucket {
     /** bucketTs -> delayLedgerId -> entryId bitmap. Guarded by this. */
     final Long2ObjectRBTreeMap<Long2ObjectRBTreeMap<LongBitmap>> index =
             new Long2ObjectRBTreeMap<>();
+    /** bucketTs -> pending bytes of the entries indexed under it. Guarded by this. */
+    final Long2LongOpenHashMap keyBytes = new Long2LongOpenHashMap();
     long minDeliverAt = Long.MAX_VALUE;
     long maxDeliverAt = Long.MIN_VALUE;
     /** Highest fully drained 512ms key whose rewrites are checkpoint-durable. */
@@ -62,6 +65,14 @@ final class DelayBucket {
     volatile boolean evictionPending;
     /** Appends that are durable but not yet indexed. Guarded by this. */
     private long inflightAppends;
+    /** Popped entries whose rewrite has not settled yet. Guarded by this. */
+    private long pendingPops;
+    /** Entry of this bucket's index snapshot (in its own ledger), or -1. Guarded by this. */
+    private long snapshotEntryId = -1;
+    /** Ledger of this bucket's index snapshot, or -1. Guarded by this. */
+    private long snapshotLedgerId = -1;
+    /** True while a snapshot append/registration is in flight. Guarded by this. */
+    volatile boolean snapshotPending;
     /** True while a reclaim is durably dropping the bucket from the registry. Guarded by this. */
     private boolean reclaiming;
 
@@ -72,9 +83,11 @@ final class DelayBucket {
         this.ledger = ledger;
     }
 
-    synchronized void addIndex(long deliverAt, long ledgerId, long entryId) {
-        index.computeIfAbsent(roundUp(deliverAt), k -> new Long2ObjectRBTreeMap<>())
+    synchronized void addIndex(long deliverAt, long ledgerId, long entryId, long length) {
+        long key = roundUp(deliverAt);
+        index.computeIfAbsent(key, k -> new Long2ObjectRBTreeMap<>())
                 .computeIfAbsent(ledgerId, k -> LongBitmaps.create()).checkedAdd(entryId);
+        keyBytes.put(key, keyBytes.get(key) + length);
         minDeliverAt = Math.min(minDeliverAt, deliverAt);
         maxDeliverAt = Math.max(maxDeliverAt, deliverAt);
     }
@@ -101,6 +114,49 @@ final class DelayBucket {
         pendingBytes += delta;
     }
 
+    /**
+     * Settles a rewritten entry: drops its bytes from the bucket total and from the 512ms key it
+     * was indexed under. The per-key totals are what a snapshot persists, so their sum must stay
+     * equal to {@link #pendingBytes}.
+     */
+    synchronized void completePending(long deliverAt, long length) {
+        pendingBytes -= length;
+        long key = roundUp(deliverAt);
+        long remaining = keyBytes.get(key) - length;
+        if (remaining > 0) {
+            keyBytes.put(key, remaining);
+        } else {
+            keyBytes.remove(key);
+        }
+    }
+
+    /** Bytes of the entries indexed under the given 512ms key (0 when none). */
+    synchronized long keyBytes(long key) {
+        return keyBytes.get(key);
+    }
+
+    /** Restores one snapshot key into the index, with its captured pending bytes. */
+    synchronized void restoreSnapshotKey(long key, Long2ObjectRBTreeMap<LongBitmap> byLedger,
+            long bytes) {
+        index.put(key, byLedger);
+        keyBytes.put(key, bytes);
+        pendingBytes += bytes;
+        // Only the rounded key survived the snapshot, which is what reclaim compares against
+        // ({@code roundUp(maxDeliverAt)}) and eviction stores as the cold estimate.
+        minDeliverAt = Math.min(minDeliverAt, key);
+        maxDeliverAt = Math.max(maxDeliverAt, key);
+    }
+
+    /** Discards a partial index rebuild and its byte accounting. */
+    synchronized void resetIndex() {
+        index.clear();
+        keyBytes.clear();
+        pendingBytes = 0;
+        pendingFirstTs = Long.MAX_VALUE;
+        minDeliverAt = Long.MAX_VALUE;
+        maxDeliverAt = Long.MIN_VALUE;
+    }
+
     /** Restores a spilled sealed bucket metadata-only: no scan, the index stays unloaded. */
     synchronized void restoreCold(long minDeliverAt, long maxDeliverAt, long bytes) {
         indexLoaded = false;
@@ -115,8 +171,8 @@ final class DelayBucket {
      * bounds/bytes/cardinality, or null when the bucket must stay resident.
      */
     synchronized EvictionPlan beginEviction(long now) {
-        if (!indexLoaded || evictionPending || compacting || reclaiming || inflightAppends > 0
-                || !sealed || index.isEmpty() || firstBucketTs() <= now) {
+        if (!indexLoaded || evictionPending || snapshotPending || compacting || reclaiming
+                || inflightAppends > 0 || !sealed || index.isEmpty() || firstBucketTs() <= now) {
             return null;
         }
         evictionPending = true;
@@ -126,6 +182,7 @@ final class DelayBucket {
     /** Spills the index once its cold estimate is durable; the bytes stay globally accounted. */
     synchronized void evictIndex(long minDeliverAt, long maxDeliverAt, long bytes) {
         index.clear();
+        keyBytes.clear();
         indexLoaded = false;
         this.minDeliverAt = minDeliverAt;
         this.maxDeliverAt = maxDeliverAt;
@@ -149,9 +206,13 @@ final class DelayBucket {
         return count;
     }
 
-    /** Reserves an in-flight append slot; false when frozen for compaction. */
+    /**
+     * Reserves an in-flight append slot; false when the bucket is frozen for compaction or for a
+     * snapshot. A rejected append re-routes to the active bucket (the delay frame carries its own
+     * due time, so its bucket placement is free).
+     */
     synchronized boolean beginAppend() {
-        if (compacting) {
+        if (compacting || snapshotPending || snapshotEntryId >= 0) {
             return false;
         }
         inflightAppends++;
@@ -160,6 +221,55 @@ final class DelayBucket {
 
     synchronized void endAppend() {
         inflightAppends--;
+    }
+
+    /** Accounts for popped entries whose rewrite has not settled yet. */
+    synchronized void beginPops(int count) {
+        pendingPops += count;
+    }
+
+    synchronized void endPops(int count) {
+        pendingPops -= count;
+    }
+
+    /**
+     * Freezes the bucket for a snapshot when it is quiescent: sealed, loaded, with no append or
+     * unsolved pop in flight. While frozen no append or pop starts, so the index the snapshot
+     * captures cannot change under it.
+     */
+    synchronized boolean beginSnapshot() {
+        if (!sealed || !indexLoaded || snapshotPending || snapshotEntryId >= 0
+                || compacting || reclaiming || evictionPending || inflightAppends > 0
+                || pendingPops > 0 || index.isEmpty()) {
+            return false;
+        }
+        snapshotPending = true;
+        return true;
+    }
+
+    /** Records the durably appended snapshot entry and releases the freeze. */
+    synchronized void snapshotWritten(long ledgerId, long entryId) {
+        snapshotPending = false;
+        snapshotLedgerId = ledgerId;
+        snapshotEntryId = entryId;
+    }
+
+    synchronized void abortSnapshot() {
+        snapshotPending = false;
+    }
+
+    /** Restores the snapshot reference learned from the registry. */
+    synchronized void restoreSnapshotRef(long ledgerId, long entryId) {
+        snapshotLedgerId = ledgerId;
+        snapshotEntryId = entryId;
+    }
+
+    synchronized long snapshotEntryId() {
+        return snapshotEntryId;
+    }
+
+    synchronized long snapshotLedgerId() {
+        return snapshotLedgerId;
     }
 
     /**
@@ -171,8 +281,8 @@ final class DelayBucket {
         // A cold bucket is never reclaimed on its empty (unloaded) index: it must be loaded
         // and found fully drained, or its pending entries would be deleted unseen.
         return indexLoaded && sealed && !reclaiming && !compacting && !evictionPending
-                && index.isEmpty() && inflightAppends == 0
-                && drainedThroughBucketTs >= roundUp(maxDeliverAt);
+                && !snapshotPending && index.isEmpty() && inflightAppends == 0
+                && pendingPops == 0 && drainedThroughBucketTs >= roundUp(maxDeliverAt);
     }
 
     /**
@@ -184,7 +294,7 @@ final class DelayBucket {
         // An in-flight append may still index into this bucket after the snapshot is taken;
         // freezing now would let the migration miss it and delete the entry with the source.
         if (compacting || !sealed || index.isEmpty() || inflightAppends > 0
-                || minAliveRatio <= 0) {
+                || snapshotPending || minAliveRatio <= 0) {
             return false;
         }
         long alive = 0;

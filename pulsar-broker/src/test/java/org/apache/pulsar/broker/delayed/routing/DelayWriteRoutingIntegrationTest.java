@@ -51,6 +51,8 @@ public class DelayWriteRoutingIntegrationTest extends BrokerTestBase {
         conf.setDelayedDeliveryTickTimeMillis(100);
         // Small enough to force chunking in the chunked-delayed-message test.
         conf.setMaxMessageSize(64 * 1024);
+        // Small enough that two routed messages seal a bucket (and persist its index snapshot).
+        conf.setDelayedDeliveryWriteRoutingBucketMaxEntries(2);
         baseSetup();
     }
 
@@ -92,6 +94,51 @@ public class DelayWriteRoutingIntegrationTest extends BrokerTestBase {
 
         // The rewrite appended exactly the message body to the business ledger.
         assertThat(businessLedger.getNumberOfEntries()).isEqualTo(1);
+    }
+
+    @Test(timeOut = 30000)
+    public void unloadRecoversSealedBucketFromItsIndexSnapshot() throws Exception {
+        String topic = newTopicName();
+        // No batching: each send must be its own routed entry so the second one seals the bucket.
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscribe();
+
+        long deliverAt = System.currentTimeMillis() + 3000;
+        producer.newMessage().deliverAt(deliverAt)
+                .value("a".getBytes(StandardCharsets.UTF_8)).send();
+        producer.newMessage().deliverAt(deliverAt)
+                .value("b".getBytes(StandardCharsets.UTF_8)).send();
+
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topic).get(10, TimeUnit.SECONDS).orElseThrow();
+        ManagedLedger businessLedger = persistentTopic.getManagedLedger();
+        // The second routed message seals bucket 1, which persists its index as a snapshot.
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(businessLedger.getProperties().get(TopicDelayRouter.REGISTRY_PROPERTY))
+                        .contains("sealed=1").contains("snap=1:"));
+        assertThat(businessLedger.getNumberOfEntries()).isZero();
+
+        // Unload and reopen the topic: recovery decodes the snapshot instead of scanning.
+        admin.topics().unload(topic);
+
+        Message<byte[]> first = consumer.receive(10, TimeUnit.SECONDS);
+        Message<byte[]> second = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(first).isNotNull();
+        assertThat(second).isNotNull();
+        assertThat(Arrays.asList(
+                new String(first.getValue(), StandardCharsets.UTF_8),
+                new String(second.getValue(), StandardCharsets.UTF_8)))
+                .containsExactlyInAnyOrder("a", "b");
+        consumer.acknowledge(first);
+        consumer.acknowledge(second);
     }
 
     @Test(timeOut = 30000)
