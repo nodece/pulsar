@@ -41,7 +41,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.atomic.LongAdder;
 import java.util.function.UnaryOperator;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BookKeeper;
@@ -58,7 +57,6 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
-import org.apache.bookkeeper.mledger.util.StatsBuckets;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -68,7 +66,6 @@ import org.apache.pulsar.common.policies.data.stats.TopicMetricBean;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.LongBitmap;
-import org.apache.pulsar.common.util.collections.LongBitmaps;
 
 /**
  * Routes delayed messages into a dedicated per-bucket ManagedLedger storage at write time and
@@ -98,15 +95,13 @@ import org.apache.pulsar.common.util.collections.LongBitmaps;
  * covers are durable — at-least-once with a bounded duplicate window of one 512ms bucket.</li>
  * </ul>
  *
- * <p>Deferred by design (follow-up phases, see the design doc): index segment persistence and
- * lazy loading, far-future dormancy, long-tail compaction, and read-amplification upgrades.
+ * <p>Cold sealed buckets are spilled and lazily re-scanned when they approach due (bucket-level
+ * lazy loading), and a sealed bucket whose live tail is small is compacted into a fresh bucket.
+ * Deferred by design (follow-up phases, see the design doc): segment-level index persistence and
+ * lazy loading, far-future dormancy, and read-amplification (sorting) upgrades.
  */
 @CustomLog
 public final class TopicDelayRouter implements AutoCloseable {
-
-    /** Index bucket granularity: 512ms (power of two), decoupled from the tick. */
-    static final int GRANULARITY_BITS = 9;
-    static final long GRANULARITY_MS = 1L << GRANULARITY_BITS;
 
     /**
      * Managed-ledger property holding the bucket registry, shaped as
@@ -235,7 +230,7 @@ public final class TopicDelayRouter implements AutoCloseable {
      * mutations). Durable writes are serialized through {@link #registryWriteChain}.
      */
     private final Object registryLock = new Object();
-    private Registry registryState;                                    // Guarded by registryLock
+    private BucketRegistry registryState;                                    // Guarded by registryLock
     private CompletableFuture<Void> registryWriteChain =                // Guarded by registryLock
             CompletableFuture.completedFuture(null);
     private volatile boolean registryDirty;
@@ -273,47 +268,7 @@ public final class TopicDelayRouter implements AutoCloseable {
     private long lastFireAt;                       // Guarded by timerLock
     private long timerGeneration;                  // Guarded by timerLock
 
-    private final LongAdder routedEntries = new LongAdder();
-    private final LongAdder rewrittenEntries = new LongAdder();
-    private final LongAdder failedEntries = new LongAdder();
-    private final LongAdder recoveredBuckets = new LongAdder();
-    /** Range reads issued by the coalesced drain path. */
-    private final LongAdder rangeReads = new LongAdder();
-    /** Bytes read by range reads, including the holes skipped between coalesced entries. */
-    private final LongAdder rangeReadBytes = new LongAdder();
-    /** Of {@link #rangeReadBytes}, the bytes of entries actually due and rewritten. */
-    private final LongAdder rangeUsefulBytes = new LongAdder();
-    /** Due entries read through range reads (the coalesced path only). */
-    private final LongAdder rangeUsefulEntries = new LongAdder();
-    /** Bytes appended to the delay storage (framed: 8-byte deliverAt + headers and payload). */
-    private final LongAdder routedBytes = new LongAdder();
-    /** Bytes written back to the business ledger. */
-    private final LongAdder rewrittenBytes = new LongAdder();
-    /** Long-tail compaction events (phase P4). */
-    private final LongAdder compactionEvents = new LongAdder();
-
-    /** Delivery-lag histogram boundaries in milliseconds (rewrite time minus deliverAt). */
-    static final long[] DELIVERY_LAG_BOUNDARIES = new long[]{50, 100, 500, 1_000, 5_000, 30_000, 60_000};
-    private final StatsBuckets deliveryLagMs = new StatsBuckets(DELIVERY_LAG_BOUNDARIES);
-    /** Guards {@link StatsBuckets#snapshot()}, which is not safe against concurrent snapshots. */
-    private final Object statsLock = new Object();
-
-    // Metric names: intentionally topic-level and independent of the metric backend.
-    static final String METRIC_ROUTE_IN_TOTAL = "pulsar_delay_route_in_total";
-    static final String METRIC_ROUTE_IN_BYTES_TOTAL = "pulsar_delay_route_in_bytes_total";
-    static final String METRIC_ROUTE_DRAIN_TOTAL = "pulsar_delay_route_drain_total";
-    static final String METRIC_ROUTE_DRAIN_BYTES_TOTAL = "pulsar_delay_route_drain_bytes_total";
-    static final String METRIC_WRITE_AMPLIFICATION = "pulsar_delay_write_amplification";
-    static final String METRIC_DELIVERY_LAG_MS = "pulsar_delay_delivery_lag_ms";
-    static final String METRIC_READ_COALESCE_RATIO = "pulsar_delay_read_coalesce_ratio";
-    static final String METRIC_READ_AMPLIFICATION = "pulsar_delay_read_amplification";
-    static final String METRIC_ACTIVE_LEDGERS = "pulsar_delay_active_ledgers_total";
-    static final String METRIC_IN_MEMORY_INDEX_ENTRIES = "pulsar_delay_in_memory_index_entries";
-    static final String METRIC_BUCKET_ACTIVE = "pulsar_delay_bucket_active";
-    static final String METRIC_BUCKET_SEALED = "pulsar_delay_bucket_sealed";
-    static final String METRIC_BUCKET_COLD = "pulsar_delay_bucket_cold";
-    static final String METRIC_WATERMARK_STALL_AGE_MS = "pulsar_delay_watermark_stall_age_ms";
-    static final String METRIC_COMPACTION_EVENTS = "pulsar_delay_compaction_events_total";
+    private final DelayRoutingStats stats = new DelayRoutingStats();
 
     public TopicDelayRouter(PersistentTopic topic, PulsarService pulsar, Timer hostTimer) {
         this.topic = topic;
@@ -354,12 +309,12 @@ public final class TopicDelayRouter implements AutoCloseable {
                 + TopicName.get(topic.getName()).getPersistenceNamingEncoding() + "/";
         String state = businessLedger.getProperties().get(REGISTRY_PROPERTY);
         if (state == null) {
-            registryState = Registry.parse(Registry.INITIAL);
+            registryState = BucketRegistry.parse(BucketRegistry.INITIAL);
             recoveryReady.complete(null); // fresh topic, nothing routed yet
         } else {
             // Parse eagerly: a corrupt registry must fail the router construction (the caller
             // then falls back to the native path) instead of retrying recovery forever.
-            registryState = Registry.parse(state);
+            registryState = BucketRegistry.parse(state);
             attemptRecovery(state);
         }
     }
@@ -417,7 +372,7 @@ public final class TopicDelayRouter implements AutoCloseable {
     }
 
     private CompletableFuture<Void> doRecover(String state) {
-        Registry registry = Registry.parse(state);
+        BucketRegistry registry = BucketRegistry.parse(state);
         // A crash interrupted a compaction: the half-built target was never committed, so
         // discard it and clear the marker. The source bucket is opened below and its index is
         // rebuilt from scratch, so the next round re-migrates the long tail losslessly.
@@ -439,7 +394,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                     buckets.put(seq, bucket);
                     bucket.drainedThroughBucketTs = drainedThrough;
                     bucket.sealed = sealed;
-                    recoveredBuckets.increment();
+                    stats.bucketRecovered();
                     if (sealed && meta != null) {
                         // The index was spilled to the bucket ledger before the unload. Keep it
                         // cold (metadata only) and scan it lazily once it approaches due, so
@@ -567,7 +522,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                     int length = buf.readableBytes();
                     try {
                         long deliverAt = buf.readLong();
-                        if (roundUp(deliverAt) > drainedThrough) {
+                        if (DelayBucket.roundUp(deliverAt) > drainedThrough) {
                             bucket.addIndex(deliverAt, entry.getLedgerId(), entry.getEntryId());
                             bucket.addPendingBytes(length);
                             pendingDelayedBytes.addAndGet(length);
@@ -885,14 +840,13 @@ public final class TopicDelayRouter implements AutoCloseable {
                     bucket.addIndex(deliverAt, position.getLedgerId(), position.getEntryId());
                     bucket.addPendingBytes(framed.readableBytes());
                     pendingDelayedBytes.addAndGet(framed.readableBytes());
-                    routedBytes.add(framed.readableBytes());
+                    stats.messageRouted(framed.readableBytes());
                     return position;
                 })
                 .whenComplete((position, ex) -> {
                     try {
                         if (ex == null) {
                             appendVersion.incrementAndGet();
-                            routedEntries.increment();
                             // The round's floor recompute may have run while this append was
                             // in flight; re-lower the floor and re-arm once it is durable.
                             nextDeliverAt.accumulateAndGet(deliverAt, Math::min);
@@ -1162,10 +1116,10 @@ public final class TopicDelayRouter implements AutoCloseable {
                     }
                     floor.accumulateAndGet(bucket.firstBucketTs(), Math::min);
                     if (!failed.isEmpty() || !advanced) {
-                        failedEntries.add(failed.size());
+                        stats.messagesFailed(failed.size());
                         floor.accumulateAndGet(cutoff + 1, Math::min);
                     } else {
-                        rewrittenEntries.add(popped.size());
+                        stats.messagesRewritten(popped.size());
                         checkpoint(bucket.seq, bucket.drainedThroughBucketTs);
                         maybeReclaim(bucket);
                         maybeCompact(bucket);
@@ -1181,7 +1135,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             Entry cached = takePrefetched(pop.ledgerId(), pop.entryId());
             CompletableFuture<Void> write = cached != null
                     ? rewriteEntry(bucket, cached)
-                    : readEntry(bucket.ledger, PositionFactory.create(pop.ledgerId, pop.entryId()))
+                    : readEntry(bucket.ledger, PositionFactory.create(pop.ledgerId(), pop.entryId()))
                             .thenCompose(entry -> rewriteEntry(bucket, entry));
             writes.add(write);
         }
@@ -1202,7 +1156,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                     bucket.addPendingBytes(-length);
                     pendingDelayedBytes.addAndGet(-length);
                     if (deliverAt > 0) {
-                        deliveryLagMs.addValue(Math.max(0, System.currentTimeMillis() - deliverAt));
+                        stats.recordDeliveryLag(System.currentTimeMillis() - deliverAt);
                     }
                 });
     }
@@ -1317,10 +1271,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                 // Prefetch reads are speculative overhead and must not distort the drain's
                 // read-amplification metrics.
                 if (countMetrics) {
-                    rangeReads.increment();
-                    rangeReadBytes.add(readBytes);
-                    rangeUsefulBytes.add(usefulBytes);
-                    rangeUsefulEntries.add(usefulEntries);
+                    stats.rangeRead(readBytes, usefulBytes, usefulEntries);
                 }
             }
         });
@@ -1342,7 +1293,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             return;
         }
         // Index keys are 512ms-rounded, while nextDeliverAt can hold the raw deliverAt.
-        long key = roundUp(target);
+        long key = DelayBucket.roundUp(target);
         if (key == Long.MAX_VALUE) {
             return;
         }
@@ -1519,7 +1470,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             if (writes.get(i).isCompletedExceptionally()) {
                 break;
             }
-            watermark = popped.get(i).bucketTs;
+            watermark = popped.get(i).bucketTs();
         }
         return watermark;
     }
@@ -1534,7 +1485,7 @@ public final class TopicDelayRouter implements AutoCloseable {
         businessLedger.asyncAddEntry(body.duplicate(), new AsyncCallbacks.AddEntryCallback() {
             @Override
             public void addComplete(Position position, ByteBuf entryData, Object ctx) {
-                rewrittenBytes.add(length);
+                stats.bytesRewritten(length);
                 future.complete(null);
             }
 
@@ -1756,7 +1707,7 @@ public final class TopicDelayRouter implements AutoCloseable {
                 updateTimer();
             }
             deleteBucketStorage(source.seq);
-            compactionEvents.increment();
+            stats.compactionFinished();
         });
     }
 
@@ -2055,7 +2006,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             if (buf.readableBytes() < 8) {
                 log.error().attr("ledgerId", entry.getLedgerId()).attr("entryId", entry.getEntryId())
                         .log("Corrupt delay-storage entry shorter than the frame header; skipped");
-                failedEntries.increment();
+                stats.messageFailed();
                 return CompletableFuture.completedFuture(null);
             }
             buf.skipBytes(8);
@@ -2079,7 +2030,7 @@ public final class TopicDelayRouter implements AutoCloseable {
             log.error().attr("ledgerId", entry.getLedgerId()).attr("entryId", entry.getEntryId())
                     .exceptionMessage(t)
                     .log("Corrupt delay-storage entry metadata; entry skipped");
-            failedEntries.increment();
+            stats.messageFailed();
             return CompletableFuture.completedFuture(null);
         } finally {
             entry.release();
@@ -2101,11 +2052,11 @@ public final class TopicDelayRouter implements AutoCloseable {
      * order. A failed write is retried in the background with the latest state — by construction
      * the next successful write persists every earlier in-memory mutation too.
      */
-    private CompletableFuture<Registry> updateRegistry(UnaryOperator<Registry> mutation) {
-        CompletableFuture<Registry> result = new CompletableFuture<>();
+    private CompletableFuture<BucketRegistry> updateRegistry(UnaryOperator<BucketRegistry> mutation) {
+        CompletableFuture<BucketRegistry> result = new CompletableFuture<>();
         syncRegistry(() -> {
             registryState = mutation.apply(registryState);
-            Registry applied = registryState;
+            BucketRegistry applied = registryState;
             CompletableFuture<Void> write = enqueueRegistryWrite(applied);
             write.whenComplete((__, ex) -> {
                 if (ex == null) {
@@ -2124,14 +2075,14 @@ public final class TopicDelayRouter implements AutoCloseable {
     }
 
     /** Serializes durable registry writes; must be called while holding {@link #registryLock}. */
-    private CompletableFuture<Void> enqueueRegistryWrite(Registry registry) {
+    private CompletableFuture<Void> enqueueRegistryWrite(BucketRegistry registry) {
         registryWriteChain = registryWriteChain
                 .handle((__, ___) -> null)
                 .thenCompose(__ -> persistRegistry(registry));
         return registryWriteChain;
     }
 
-    private CompletableFuture<Void> persistRegistry(Registry registry) {
+    private CompletableFuture<Void> persistRegistry(BucketRegistry registry) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         businessLedger.asyncSetProperty(REGISTRY_PROPERTY, registry.encode(),
                 new AsyncCallbacks.UpdatePropertiesCallback() {
@@ -2154,7 +2105,7 @@ public final class TopicDelayRouter implements AutoCloseable {
         }
     }
 
-    private Registry currentRegistry() {
+    private BucketRegistry currentRegistry() {
         synchronized (registryLock) {
             return registryState;
         }
@@ -2182,195 +2133,9 @@ public final class TopicDelayRouter implements AutoCloseable {
         });
     }
 
-    /**
-     * The bucket registry ({@code active=<seq>;sealed=<csv>;ckpt=<id>}), the only recovery anchor.
-     */
-    static final class Registry {
-        static final String INITIAL = "active=-1;sealed=;ckpt=-1";
-        final long activeSeq;
-        final List<Long> sealed;
-        final long checkpointLedgerId;
-        /** Bucket being built by an interrupted-or-running compaction, or -1. */
-        final long compactingNew;
-        /** Sealed bucket whose long tail is being migrated away, or -1. */
-        final long compactingOld;
-        /**
-         * seq → {minDeliverAt, maxDeliverAt, pendingBytes} for sealed buckets whose index was
-         * spilled cold: recovery restores them metadata-only and scans lazily when they come due.
-         */
-        final Map<Long, long[]> sealedMeta;
-
-        Registry(long activeSeq, List<Long> sealed, long checkpointLedgerId,
-                long compactingNew, long compactingOld, Map<Long, long[]> sealedMeta) {
-            this.activeSeq = activeSeq;
-            this.sealed = sealed;
-            this.checkpointLedgerId = checkpointLedgerId;
-            this.compactingNew = compactingNew;
-            this.compactingOld = compactingOld;
-            this.sealedMeta = sealedMeta;
-        }
-
-        static Registry parse(String value) {
-            long active = -1;
-            List<Long> sealed = new ArrayList<>();
-            long ckpt = -1;
-            long compactingNew = -1;
-            long compactingOld = -1;
-            Map<Long, long[]> sealedMeta = new HashMap<>();
-            for (String part : value.split(";")) {
-                if (part.startsWith("active=")) {
-                    active = Long.parseLong(part.substring(7));
-                } else if (part.startsWith("sealed=")) {
-                    String csv = part.substring(7);
-                    if (!csv.isEmpty()) {
-                        for (String s : csv.split(",")) {
-                            sealed.add(Long.parseLong(s));
-                        }
-                    }
-                } else if (part.startsWith("ckpt=")) {
-                    ckpt = Long.parseLong(part.substring(5));
-                } else if (part.startsWith("compacting=")) {
-                    String pair = part.substring(11);
-                    int colon = pair.indexOf(':');
-                    if (colon > 0) {
-                        compactingNew = Long.parseLong(pair.substring(0, colon));
-                        compactingOld = Long.parseLong(pair.substring(colon + 1));
-                    }
-                } else if (part.startsWith("meta=")) {
-                    parseSealedMeta(part.substring(5), sealedMeta);
-                }
-            }
-            return new Registry(active, sealed, ckpt, compactingNew, compactingOld, sealedMeta);
-        }
-
-        /** Parses {@code seq:min:max:bytes,...}; malformed entries are skipped, not fatal. */
-        private static void parseSealedMeta(String body, Map<Long, long[]> into) {
-            if (body.isEmpty()) {
-                return;
-            }
-            for (String entry : body.split(",")) {
-                int c1 = entry.indexOf(':');
-                int c2 = entry.indexOf(':', c1 + 1);
-                int c3 = entry.indexOf(':', c2 + 1);
-                if (c1 > 0 && c2 > c1 && c3 > c2) {
-                    into.put(Long.parseLong(entry.substring(0, c1)), new long[]{
-                            Long.parseLong(entry.substring(c1 + 1, c2)),
-                            Long.parseLong(entry.substring(c2 + 1, c3)),
-                            Long.parseLong(entry.substring(c3 + 1))});
-                }
-            }
-        }
-
-        String encode() {
-            StringBuilder sb = new StringBuilder("active=").append(activeSeq).append(";sealed=");
-            for (int i = 0; i < sealed.size(); i++) {
-                if (i > 0) {
-                    sb.append(',');
-                }
-                sb.append(sealed.get(i));
-            }
-            sb.append(";ckpt=").append(checkpointLedgerId);
-            if (compactingNew >= 0) {
-                sb.append(";compacting=").append(compactingNew).append(':').append(compactingOld);
-            }
-            if (!sealedMeta.isEmpty()) {
-                sb.append(";meta=");
-                // Deterministic order so the persisted string is stable across restarts.
-                List<Long> seqs = new ArrayList<>(sealedMeta.keySet());
-                seqs.sort(null);
-                for (int i = 0; i < seqs.size(); i++) {
-                    if (i > 0) {
-                        sb.append(',');
-                    }
-                    long[] m = sealedMeta.get(seqs.get(i));
-                    sb.append(seqs.get(i)).append(':').append(m[0]).append(':').append(m[1])
-                            .append(':').append(m[2]);
-                }
-            }
-            return sb.toString();
-        }
-
-        List<Long> allBuckets() {
-            // A crash between a seal and the next bucket creation leaves the sealed bucket
-            // also registered as active: dedupe, or recovery would open it twice and split
-            // its index across two bucket objects.
-            List<Long> all = new ArrayList<>(sealed);
-            if (activeSeq >= 0 && !sealed.contains(activeSeq)) {
-                all.add(activeSeq);
-            }
-            return all;
-        }
-
-        Registry withActive(long seq) {
-            List<Long> next = new ArrayList<>(sealed);
-            // Dedupe: a seal recorded concurrently with this activation may already have put the
-            // previous active bucket in the sealed list, and recovery must not open it twice.
-            if (activeSeq >= 0 && activeSeq != seq && !next.contains(activeSeq)) {
-                next.add(activeSeq);
-            }
-            return new Registry(seq, next, checkpointLedgerId, compactingNew, compactingOld,
-                    sealedMeta);
-        }
-
-        Registry withSealed(long seq) {
-            List<Long> next = new ArrayList<>(sealed);
-            if (!next.contains(seq)) {
-                next.add(seq);
-            }
-            return new Registry(activeSeq, next, checkpointLedgerId, compactingNew, compactingOld,
-                    sealedMeta);
-        }
-
-        Registry withoutBucket(long seq) {
-            List<Long> next = new ArrayList<>(sealed);
-            next.remove(seq);
-            Map<Long, long[]> nextMeta = sealedMeta;
-            if (sealedMeta.containsKey(seq)) {
-                nextMeta = new HashMap<>(sealedMeta);
-                nextMeta.remove(seq);
-            }
-            return new Registry(activeSeq == seq ? -1 : activeSeq, next, checkpointLedgerId,
-                    compactingNew, compactingOld, nextMeta);
-        }
-
-        Registry withCheckpointLedger(long ledgerId) {
-            return new Registry(activeSeq, sealed, ledgerId, compactingNew, compactingOld,
-                    sealedMeta);
-        }
-
-        /** Marks a compaction in flight so recovery discards the half-built target bucket. */
-        Registry withCompacting(long newSeq, long oldSeq) {
-            return new Registry(activeSeq, new ArrayList<>(sealed), checkpointLedgerId, newSeq,
-                    oldSeq, sealedMeta);
-        }
-
-        /** Clears the compaction marker once the target is committed or discarded. */
-        Registry withoutCompacting() {
-            return new Registry(activeSeq, new ArrayList<>(sealed), checkpointLedgerId, -1, -1,
-                    sealedMeta);
-        }
-
-        /** Records (or refreshes) the cold-index estimate for a spilled sealed bucket. */
-        Registry withMeta(long seq, long minDeliverAt, long maxDeliverAt, long bytes) {
-            Map<Long, long[]> next = new HashMap<>(sealedMeta);
-            next.put(seq, new long[]{minDeliverAt, maxDeliverAt, bytes});
-            return new Registry(activeSeq, sealed, checkpointLedgerId, compactingNew, compactingOld,
-                    next);
-        }
-    }
-
     // --------------------------------------------------------------------------------------------
     // Lifecycle
     // --------------------------------------------------------------------------------------------
-
-    /** Strict round-up to the 512ms bucket key: never delivers early. */
-    static long roundUp(long deliverAt) {
-        long rounded = deliverAt + (GRANULARITY_MS - 1);
-        if (rounded < deliverAt) {
-            return Long.MAX_VALUE;
-        }
-        return (rounded >> GRANULARITY_BITS) << GRANULARITY_BITS;
-    }
 
     /**
      * Closes the router without waiting for the in-flight drain round: the timer stops and the
@@ -2460,7 +2225,7 @@ public final class TopicDelayRouter implements AutoCloseable {
         if (closed.get()) {
             return CompletableFuture.completedFuture(null);
         }
-        Registry registry = currentRegistry();
+        BucketRegistry registry = currentRegistry();
         long checkpoint = registry.checkpointLedgerId >= 0
                 ? registry.checkpointLedgerId : checkpointLedgerId;
         List<Long> seqs = new ArrayList<>(buckets.keySet());
@@ -2495,14 +2260,14 @@ public final class TopicDelayRouter implements AutoCloseable {
         if (checkpoint >= 0) {
             deleteCheckpointLedger(checkpoint);
         }
-        return updateRegistry(reg -> Registry.parse(Registry.INITIAL)).thenApply(__ -> null);
+        return updateRegistry(reg -> BucketRegistry.parse(BucketRegistry.INITIAL)).thenApply(__ -> null);
     }
 
     /** Deletes the whole delay storage on topic deletion (registry dies with the topic ledger). */
     public void delete() {
         // Enumerate from the durable registry too: on a router that was closed after an unload,
         // the bucket map is already empty but the storage still exists.
-        Registry registry = currentRegistry();
+        BucketRegistry registry = currentRegistry();
         List<Long> seqs = new ArrayList<>(buckets.keySet());
         for (long seq : registry.allBuckets()) {
             if (!seqs.contains(seq)) {
@@ -2567,97 +2332,19 @@ public final class TopicDelayRouter implements AutoCloseable {
      * there is traffic to divide by.
      */
     public Map<String, TopicMetricBean> genTopicMetricMap() {
-        long now = System.currentTimeMillis();
-        long activeBuckets = 0;
-        long sealedBuckets = 0;
-        long coldBuckets = 0;
-        long indexEntries = 0;
-        long stallAgeMs = 0;
-        for (DelayBucket bucket : buckets.values()) {
-            if (!bucket.indexLoaded) {
-                coldBuckets++;
-            }
-            if (bucket.sealed) {
-                sealedBuckets++;
-            } else if (bucket.seq == activeSeq) {
-                activeBuckets++;
-            }
-            indexEntries += bucket.indexCardinality();
-            long stalledSince = bucket.stalledSince;
-            if (stalledSince > 0) {
-                stallAgeMs = Math.max(stallAgeMs, now - stalledSince);
-            }
-        }
-
-        Map<String, TopicMetricBean> metrics = new HashMap<>();
-        metrics.put(METRIC_ROUTE_IN_TOTAL,
-                new TopicMetricBean(METRIC_ROUTE_IN_TOTAL, routedEntries.sum(), null));
-        metrics.put(METRIC_ROUTE_IN_BYTES_TOTAL,
-                new TopicMetricBean(METRIC_ROUTE_IN_BYTES_TOTAL, routedBytes.sum(), null));
-        metrics.put(METRIC_ROUTE_DRAIN_TOTAL,
-                new TopicMetricBean(METRIC_ROUTE_DRAIN_TOTAL, rewrittenEntries.sum(), null));
-        metrics.put(METRIC_ROUTE_DRAIN_BYTES_TOTAL,
-                new TopicMetricBean(METRIC_ROUTE_DRAIN_BYTES_TOTAL, rewrittenBytes.sum(), null));
-        metrics.put(METRIC_ACTIVE_LEDGERS,
-                new TopicMetricBean(METRIC_ACTIVE_LEDGERS, buckets.size(), null));
-        metrics.put(METRIC_IN_MEMORY_INDEX_ENTRIES,
-                new TopicMetricBean(METRIC_IN_MEMORY_INDEX_ENTRIES, indexEntries, null));
-        metrics.put(METRIC_BUCKET_ACTIVE,
-                new TopicMetricBean(METRIC_BUCKET_ACTIVE, activeBuckets, null));
-        metrics.put(METRIC_BUCKET_SEALED,
-                new TopicMetricBean(METRIC_BUCKET_SEALED, sealedBuckets, null));
-        metrics.put(METRIC_BUCKET_COLD,
-                new TopicMetricBean(METRIC_BUCKET_COLD, coldBuckets, null));
-        metrics.put(METRIC_WATERMARK_STALL_AGE_MS,
-                new TopicMetricBean(METRIC_WATERMARK_STALL_AGE_MS, stallAgeMs, null));
-        metrics.put(METRIC_COMPACTION_EVENTS,
-                new TopicMetricBean(METRIC_COMPACTION_EVENTS, compactionEvents.sum(), null));
-
-        long drainBytes = rewrittenBytes.sum();
-        metrics.put(METRIC_WRITE_AMPLIFICATION, new TopicMetricBean(METRIC_WRITE_AMPLIFICATION,
-                drainBytes <= 0 ? 0 : (double) (routedBytes.sum() + drainBytes) / drainBytes, null));
-        long coalescedEntries = rangeUsefulEntries.sum();
-        metrics.put(METRIC_READ_COALESCE_RATIO, new TopicMetricBean(METRIC_READ_COALESCE_RATIO,
-                coalescedEntries <= 0 ? 0 : 1 - (double) rangeReads.sum() / coalescedEntries, null));
-        long usefulBytes = rangeUsefulBytes.sum();
-        metrics.put(METRIC_READ_AMPLIFICATION, new TopicMetricBean(METRIC_READ_AMPLIFICATION,
-                usefulBytes <= 0 ? 0 : (double) rangeReadBytes.sum() / usefulBytes, null));
-
-        synchronized (statsLock) {
-            deliveryLagMs.snapshot();
-            long[] lagBuckets = deliveryLagMs.getBuckets();
-            for (int i = 0; i < lagBuckets.length; i++) {
-                if (lagBuckets[i] == 0) {
-                    continue;
-                }
-                String quantile = i == DELIVERY_LAG_BOUNDARIES.length
-                        ? "overflow" : Long.toString(DELIVERY_LAG_BOUNDARIES[i]);
-                String[] labels = {"quantile", quantile};
-                metrics.put(METRIC_DELIVERY_LAG_MS + joinKey(labels),
-                        new TopicMetricBean(METRIC_DELIVERY_LAG_MS, lagBuckets[i], labels));
-            }
-            metrics.put(METRIC_DELIVERY_LAG_MS + "_count",
-                    new TopicMetricBean(METRIC_DELIVERY_LAG_MS + "_count", deliveryLagMs.getCount(), null));
-            metrics.put(METRIC_DELIVERY_LAG_MS + "_sum",
-                    new TopicMetricBean(METRIC_DELIVERY_LAG_MS + "_sum", deliveryLagMs.getSum(), null));
-        }
-        return metrics;
-    }
-
-    private static String joinKey(String[] labelsAndValues) {
-        return labelsAndValues.length == 0 ? "" : "_" + String.join("_", labelsAndValues);
+        return stats.genTopicMetricMap(buckets.values(), activeSeq);
     }
 
     long routedEntries() {
-        return routedEntries.sum();
+        return stats.routedEntries();
     }
 
     long rewrittenEntries() {
-        return rewrittenEntries.sum();
+        return stats.rewrittenEntries();
     }
 
     long failedEntries() {
-        return failedEntries.sum();
+        return stats.failedEntries();
     }
 
     @VisibleForTesting
@@ -2666,27 +2353,19 @@ public final class TopicDelayRouter implements AutoCloseable {
     }
 
     long recoveredBuckets() {
-        return recoveredBuckets.sum();
+        return stats.recoveredBuckets();
     }
 
     long rangeReads() {
-        return rangeReads.sum();
+        return stats.rangeReads();
     }
 
     long rangeReadBytes() {
-        return rangeReadBytes.sum();
+        return stats.rangeReadBytes();
     }
 
     long rangeUsefulBytes() {
-        return rangeUsefulBytes.sum();
-    }
-
-    /** One popped index entry within a drain round. */
-    private record Popped(long bucketTs, long ledgerId, long entryId) {
-    }
-
-    /** Captured state of a bucket about to be spilled cold (bounds, bytes, index size). */
-    private record EvictionPlan(long minDeliverAt, long maxDeliverAt, long bytes, long cardinality) {
+        return stats.rangeUsefulBytes();
     }
 
     /** One coalesced range read and the entry-id → entry result it produces. */
@@ -2700,200 +2379,4 @@ public final class TopicDelayRouter implements AutoCloseable {
         CompletableFuture<long[]> pending;
     }
 
-    /** One delay bucket: its managed ledger plus the time-bucketed bitmap index and watermark. */
-    private static final class DelayBucket {
-        final long seq;
-        final ManagedLedger ledger;
-        /** bucketTs -> delayLedgerId -> entryId bitmap. Guarded by this. */
-        final Long2ObjectRBTreeMap<Long2ObjectRBTreeMap<LongBitmap>> index =
-                new Long2ObjectRBTreeMap<>();
-        long minDeliverAt = Long.MAX_VALUE;
-        long maxDeliverAt = Long.MIN_VALUE;
-        /** Highest fully drained 512ms key whose rewrites are checkpoint-durable. */
-        volatile long drainedThroughBucketTs;
-        volatile boolean sealed;
-        /** When the watermark last failed to advance (ms), or -1 while it is making progress. */
-        volatile long stalledSince = -1;
-        /** True while this bucket's surviving long tail is being migrated to a fresh bucket. */
-        volatile boolean compacting;
-        /** True while the index is resident; false for a cold (spilled) sealed bucket. */
-        volatile boolean indexLoaded = true;
-        /** First 512ms key covered by the index while it is cold (valid when !indexLoaded). */
-        long pendingFirstTs = Long.MAX_VALUE;
-        /** Bytes of pending entries owned by this bucket: exact while loaded, estimate while cold. */
-        long pendingBytes;
-        /** In-flight lazy load of a cold bucket's index. Guarded by this. */
-        CompletableFuture<Void> pendingLoad;
-        /** True while a memory-cap eviction is spilling this bucket's index. */
-        volatile boolean evictionPending;
-        /** Appends that are durable but not yet indexed. Guarded by this. */
-        private long inflightAppends;
-        /** True while a reclaim is durably dropping the bucket from the registry. Guarded by this. */
-        private boolean reclaiming;
-
-        final long createdAt = System.currentTimeMillis();
-
-        DelayBucket(long seq, ManagedLedger ledger) {
-            this.seq = seq;
-            this.ledger = ledger;
-        }
-
-        synchronized void addIndex(long deliverAt, long ledgerId, long entryId) {
-            index.computeIfAbsent(roundUp(deliverAt), k -> new Long2ObjectRBTreeMap<>())
-                    .computeIfAbsent(ledgerId, k -> LongBitmaps.create()).checkedAdd(entryId);
-            minDeliverAt = Math.min(minDeliverAt, deliverAt);
-            maxDeliverAt = Math.max(maxDeliverAt, deliverAt);
-        }
-
-        synchronized void reinsert(Popped pop) {
-            index.computeIfAbsent(pop.bucketTs(), k -> new Long2ObjectRBTreeMap<>())
-                    .computeIfAbsent(pop.ledgerId(), k -> LongBitmaps.create())
-                    .checkedAdd(pop.entryId());
-        }
-
-        synchronized long firstBucketTs() {
-            if (!indexLoaded) {
-                return pendingFirstTs;
-            }
-            return index.isEmpty() ? Long.MAX_VALUE : index.firstLongKey();
-        }
-
-        synchronized boolean hasPendingEntries() {
-            return indexLoaded ? !index.isEmpty() : pendingFirstTs != Long.MAX_VALUE;
-        }
-
-        /** Tracks the bytes of entries this bucket owns (framed length, pending rewrite). */
-        synchronized void addPendingBytes(long delta) {
-            pendingBytes += delta;
-        }
-
-        /** Restores a spilled sealed bucket metadata-only: no scan, the index stays unloaded. */
-        synchronized void restoreCold(long minDeliverAt, long maxDeliverAt, long bytes) {
-            indexLoaded = false;
-            this.minDeliverAt = minDeliverAt;
-            this.maxDeliverAt = maxDeliverAt;
-            pendingFirstTs = roundUp(minDeliverAt);
-            pendingBytes = bytes;
-        }
-
-        /**
-         * Freezes a loaded sealed bucket for spilling when it is not yet due. Returns the captured
-         * bounds/bytes/cardinality, or null when the bucket must stay resident.
-         */
-        synchronized EvictionPlan beginEviction(long now) {
-            if (!indexLoaded || evictionPending || compacting || reclaiming || inflightAppends > 0
-                    || !sealed || index.isEmpty() || firstBucketTs() <= now) {
-                return null;
-            }
-            evictionPending = true;
-            return new EvictionPlan(minDeliverAt, maxDeliverAt, pendingBytes, indexCardinality());
-        }
-
-        /** Spills the index once its cold estimate is durable; the bytes stay globally accounted. */
-        synchronized void evictIndex(long minDeliverAt, long maxDeliverAt, long bytes) {
-            index.clear();
-            indexLoaded = false;
-            this.minDeliverAt = minDeliverAt;
-            this.maxDeliverAt = maxDeliverAt;
-            pendingFirstTs = roundUp(minDeliverAt);
-            pendingBytes = bytes;
-            evictionPending = false;
-        }
-
-        synchronized void abortEviction() {
-            evictionPending = false;
-        }
-
-        /** Number of entries currently in the in-memory index (all 512ms buckets). */
-        synchronized long indexCardinality() {
-            long count = 0;
-            for (Long2ObjectRBTreeMap<LongBitmap> byLedger : index.values()) {
-                for (LongBitmap bitmap : byLedger.values()) {
-                    count += bitmap.cardinality();
-                }
-            }
-            return count;
-        }
-
-        /** Reserves an in-flight append slot; false when frozen for compaction. */
-        synchronized boolean beginAppend() {
-            if (compacting) {
-                return false;
-            }
-            inflightAppends++;
-            return true;
-        }
-
-        synchronized void endAppend() {
-            inflightAppends--;
-        }
-
-        /**
-         * Reclaim is decided atomically against the index and the in-flight appends: a bucket
-         * with a durable-but-unindexed append must survive, or that entry would be deleted
-         * with the bucket.
-         */
-        synchronized boolean readyToReclaim() {
-            // A cold bucket is never reclaimed on its empty (unloaded) index: it must be loaded
-            // and found fully drained, or its pending entries would be deleted unseen.
-            return indexLoaded && sealed && !reclaiming && !compacting && !evictionPending
-                    && index.isEmpty() && inflightAppends == 0
-                    && drainedThroughBucketTs >= roundUp(maxDeliverAt);
-        }
-
-        /**
-         * Starts compaction when this sealed bucket keeps almost nothing alive: fewer than
-         * {@code minAliveRatio} of the entries it ever held remain pending. A ratio <= 0 disables
-         * compaction; a bucket that is already compacted (or still mostly live) declines.
-         */
-        synchronized boolean beginCompacting(double minAliveRatio) {
-            // An in-flight append may still index into this bucket after the snapshot is taken;
-            // freezing now would let the migration miss it and delete the entry with the source.
-            if (compacting || !sealed || index.isEmpty() || inflightAppends > 0
-                    || minAliveRatio <= 0) {
-                return false;
-            }
-            long alive = 0;
-            for (var byLedger : index.values()) {
-                for (LongBitmap bitmap : byLedger.values()) {
-                    alive += bitmap.cardinality();
-                }
-            }
-            long total = ledger.getNumberOfEntries();
-            if (total <= 0 || alive >= minAliveRatio * total) {
-                return false;
-            }
-            compacting = true;
-            return true;
-        }
-
-        synchronized void endCompacting() {
-            compacting = false;
-        }
-
-        synchronized boolean beginReclaim() {
-            if (reclaiming) {
-                return false;
-            }
-            reclaiming = true;
-            return true;
-        }
-
-        synchronized void abortReclaim() {
-            reclaiming = false;
-        }
-
-        synchronized boolean trySeal(int maxEntries, long maxBytes, long maxAgeMillis, long now) {
-            if (sealed) {
-                return false;
-            }
-            if (ledger.getNumberOfEntries() < maxEntries
-                    && ledger.getTotalSize() < maxBytes
-                    && now - createdAt < maxAgeMillis) {
-                return false;
-            }
-            sealed = true;
-            return true;
-        }
-    }
 }

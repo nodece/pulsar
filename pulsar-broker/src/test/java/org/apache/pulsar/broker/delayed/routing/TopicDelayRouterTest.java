@@ -343,9 +343,9 @@ public class TopicDelayRouterTest {
 
         // One range read served two due entries across a hole read but not rewritten.
         Map<String, TopicMetricBean> metrics = local.genTopicMetricMap();
-        assertThat(metrics.get(TopicDelayRouter.METRIC_READ_COALESCE_RATIO).value)
+        assertThat(metrics.get(DelayRoutingStats.METRIC_READ_COALESCE_RATIO).value)
                 .isBetween(0.0, 1.0);
-        assertThat(metrics.get(TopicDelayRouter.METRIC_READ_AMPLIFICATION).value)
+        assertThat(metrics.get(DelayRoutingStats.METRIC_READ_AMPLIFICATION).value)
                 .isGreaterThan(1.0);
         local.close();
     }
@@ -354,7 +354,7 @@ public class TopicDelayRouterTest {
     public void readAheadCachesTheDueBodies() {
         // A key-aligned due time keeps the prefetch lead wake and the due wake distinct, with a
         // single prefetch attempt (no 512ms round-up slip past the lead).
-        long deliverAt = TopicDelayRouter.roundUp(System.currentTimeMillis() + 1500);
+        long deliverAt = DelayBucket.roundUp(System.currentTimeMillis() + 1500);
         router.append(deliverAt, payload("ahead"));
 
         ArgumentCaptor<ByteBuf> body = ArgumentCaptor.forClass(ByteBuf.class);
@@ -368,7 +368,7 @@ public class TopicDelayRouterTest {
 
     @Test
     public void readAheadFailureFallsBackToAnOrdinaryDrainRead() throws Exception {
-        long deliverAt = TopicDelayRouter.roundUp(System.currentTimeMillis() + 1500);
+        long deliverAt = DelayBucket.roundUp(System.currentTimeMillis() + 1500);
         router.append(deliverAt, payload("fallback")).get(5, TimeUnit.SECONDS);
         // Wait for the bucket ledger to be opened, then make the first range read (the prefetch,
         // which fires before the due time) never complete; the drain must read on its own.
@@ -405,17 +405,17 @@ public class TopicDelayRouterTest {
                 .until(() -> router.rewrittenEntries() == 1);
 
         Map<String, TopicMetricBean> metrics = router.genTopicMetricMap();
-        assertThat(metrics.get(TopicDelayRouter.METRIC_ROUTE_IN_TOTAL).value).isEqualTo(1);
-        assertThat(metrics.get(TopicDelayRouter.METRIC_ROUTE_IN_BYTES_TOTAL).value).isGreaterThan(0);
-        assertThat(metrics.get(TopicDelayRouter.METRIC_ROUTE_DRAIN_TOTAL).value).isEqualTo(1);
-        assertThat(metrics.get(TopicDelayRouter.METRIC_ROUTE_DRAIN_BYTES_TOTAL).value).isGreaterThan(0);
-        assertThat(metrics.get(TopicDelayRouter.METRIC_ACTIVE_LEDGERS).value).isEqualTo(1);
-        assertThat(metrics.get(TopicDelayRouter.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isZero();
-        assertThat(metrics.get(TopicDelayRouter.METRIC_BUCKET_ACTIVE).value).isEqualTo(1);
-        assertThat(metrics.get(TopicDelayRouter.METRIC_BUCKET_SEALED).value).isZero();
-        assertThat(metrics.get(TopicDelayRouter.METRIC_WRITE_AMPLIFICATION).value).isGreaterThan(1.0);
-        assertThat(metrics.get(TopicDelayRouter.METRIC_DELIVERY_LAG_MS + "_count").value).isEqualTo(1);
-        assertThat(metrics.get(TopicDelayRouter.METRIC_DELIVERY_LAG_MS + "_sum").value)
+        assertThat(metrics.get(DelayRoutingStats.METRIC_ROUTE_IN_TOTAL).value).isEqualTo(1);
+        assertThat(metrics.get(DelayRoutingStats.METRIC_ROUTE_IN_BYTES_TOTAL).value).isGreaterThan(0);
+        assertThat(metrics.get(DelayRoutingStats.METRIC_ROUTE_DRAIN_TOTAL).value).isEqualTo(1);
+        assertThat(metrics.get(DelayRoutingStats.METRIC_ROUTE_DRAIN_BYTES_TOTAL).value).isGreaterThan(0);
+        assertThat(metrics.get(DelayRoutingStats.METRIC_ACTIVE_LEDGERS).value).isEqualTo(1);
+        assertThat(metrics.get(DelayRoutingStats.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isZero();
+        assertThat(metrics.get(DelayRoutingStats.METRIC_BUCKET_ACTIVE).value).isEqualTo(1);
+        assertThat(metrics.get(DelayRoutingStats.METRIC_BUCKET_SEALED).value).isZero();
+        assertThat(metrics.get(DelayRoutingStats.METRIC_WRITE_AMPLIFICATION).value).isGreaterThan(1.0);
+        assertThat(metrics.get(DelayRoutingStats.METRIC_DELIVERY_LAG_MS + "_count").value).isEqualTo(1);
+        assertThat(metrics.get(DelayRoutingStats.METRIC_DELIVERY_LAG_MS + "_sum").value)
                 .isGreaterThanOrEqualTo(10);
     }
 
@@ -469,7 +469,7 @@ public class TopicDelayRouterTest {
         // The checkpoint says bucket 1 is drained through the entry's bucket key.
         long checkpointLedger = 99;
         java.nio.ByteBuffer record = java.nio.ByteBuffer.allocate(16);
-        record.putLong(1).putLong(TopicDelayRouter.roundUp(deliverAt));
+        record.putLong(1).putLong(DelayBucket.roundUp(deliverAt));
         checkpointStore.put(checkpointLedger,
                 new CopyOnWriteArrayList<>(List.of(record.array())));
         mlProperties.get("business").put(TopicDelayRouter.REGISTRY_PROPERTY,
@@ -507,10 +507,10 @@ public class TopicDelayRouterTest {
 
         // Recovered metadata-only: no index in memory, the estimate is still accounted pending.
         assertThat(recovered.recoveredBuckets()).isEqualTo(1);
-        assertThat(recovered.genTopicMetricMap().get(TopicDelayRouter.METRIC_BUCKET_COLD).value)
+        assertThat(recovered.genTopicMetricMap().get(DelayRoutingStats.METRIC_BUCKET_COLD).value)
                 .isEqualTo(1);
         assertThat(recovered.genTopicMetricMap()
-                .get(TopicDelayRouter.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isZero();
+                .get(DelayRoutingStats.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isZero();
         assertThat(recovered.getPendingDelayedBytes()).isEqualTo(entry.length);
         assertThat(recovered.hasPendingDelayedEntries()).isTrue();
 
@@ -540,9 +540,9 @@ public class TopicDelayRouterTest {
         local.rewriteDue().get(5, TimeUnit.SECONDS);
 
         Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
-                local.genTopicMetricMap().get(TopicDelayRouter.METRIC_BUCKET_COLD).value == 1);
+                local.genTopicMetricMap().get(DelayRoutingStats.METRIC_BUCKET_COLD).value == 1);
         assertThat(local.genTopicMetricMap()
-                .get(TopicDelayRouter.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isEqualTo(1);
+                .get(DelayRoutingStats.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isEqualTo(1);
         // The cold estimate is durable so a crash neither loses nor double-counts the backlog.
         assertThat(mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY))
                 .contains("meta=1:");
@@ -554,14 +554,14 @@ public class TopicDelayRouterTest {
 
     @Test
     public void registryRoundTripsSpilledIndexMetadata() {
-        TopicDelayRouter.Registry parsed = TopicDelayRouter.Registry.parse(
+        BucketRegistry parsed = BucketRegistry.parse(
                 "active=-1;sealed=1,2;ckpt=7;meta=1:100:200:300,2:400:500:600");
         assertThat(parsed.sealedMeta.get(1L)).containsExactly(100, 200, 300);
-        assertThat(TopicDelayRouter.Registry.parse(parsed.encode()).sealedMeta.get(2L))
+        assertThat(BucketRegistry.parse(parsed.encode()).sealedMeta.get(2L))
                 .containsExactly(400, 500, 600);
         // The initial state still encodes without the optional meta section.
-        assertThat(TopicDelayRouter.Registry.parse(TopicDelayRouter.Registry.INITIAL).encode())
-                .isEqualTo(TopicDelayRouter.Registry.INITIAL);
+        assertThat(BucketRegistry.parse(BucketRegistry.INITIAL).encode())
+                .isEqualTo(BucketRegistry.INITIAL);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -665,7 +665,7 @@ public class TopicDelayRouterTest {
         // The nine due entries are written back; the far-future entry is migrated into a fresh
         // bucket and the old ledger released.
         Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
-                local.genTopicMetricMap().get(TopicDelayRouter.METRIC_COMPACTION_EVENTS).value == 1);
+                local.genTopicMetricMap().get(DelayRoutingStats.METRIC_COMPACTION_EVENTS).value == 1);
         assertThat(deletedLedgers).contains(bucketName(1));
         assertThat(mlStore).containsKey(bucketName(2));
         assertThat(businessEntries)
@@ -676,7 +676,7 @@ public class TopicDelayRouterTest {
         // The migrated entry is still pending, now owned by the fresh bucket, and nothing is lost.
         assertThat(local.getPendingDelayedBytes()).isPositive();
         assertThat(local.genTopicMetricMap()
-                .get(TopicDelayRouter.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isEqualTo(1);
+                .get(DelayRoutingStats.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isEqualTo(1);
         local.close();
     }
 
@@ -720,10 +720,10 @@ public class TopicDelayRouterTest {
                         && !mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY)
                         .contains("compacting"));
         assertThat(mlStore).containsKey(bucketName(1));
-        assertThat(local.genTopicMetricMap().get(TopicDelayRouter.METRIC_COMPACTION_EVENTS).value)
+        assertThat(local.genTopicMetricMap().get(DelayRoutingStats.METRIC_COMPACTION_EVENTS).value)
                 .isZero();
         assertThat(local.genTopicMetricMap()
-                .get(TopicDelayRouter.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isEqualTo(1);
+                .get(DelayRoutingStats.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isEqualTo(1);
         local.close();
     }
 
@@ -754,14 +754,14 @@ public class TopicDelayRouterTest {
 
     @Test
     public void registryRoundTripsTheCompactionMarker() {
-        TopicDelayRouter.Registry parsed = TopicDelayRouter.Registry.parse(
+        BucketRegistry parsed = BucketRegistry.parse(
                 "active=-1;sealed=1,3;ckpt=7;compacting=4:3");
         assertThat(parsed.compactingNew).isEqualTo(4);
         assertThat(parsed.compactingOld).isEqualTo(3);
-        assertThat(TopicDelayRouter.Registry.parse(parsed.encode()).compactingNew).isEqualTo(4);
+        assertThat(BucketRegistry.parse(parsed.encode()).compactingNew).isEqualTo(4);
 
         // Histories without the optional marker parse to no compaction.
-        assertThat(TopicDelayRouter.Registry.parse("active=1;sealed=;ckpt=-1").compactingNew)
+        assertThat(BucketRegistry.parse("active=1;sealed=;ckpt=-1").compactingNew)
                 .isEqualTo(-1);
     }
 
@@ -771,10 +771,10 @@ public class TopicDelayRouterTest {
 
     @Test
     public void roundsUpStrictly() {
-        assertThat(TopicDelayRouter.roundUp(0)).isEqualTo(0);
-        assertThat(TopicDelayRouter.roundUp(1)).isEqualTo(512);
-        assertThat(TopicDelayRouter.roundUp(512)).isEqualTo(512);
-        assertThat(TopicDelayRouter.roundUp(513)).isEqualTo(1024);
+        assertThat(DelayBucket.roundUp(0)).isEqualTo(0);
+        assertThat(DelayBucket.roundUp(1)).isEqualTo(512);
+        assertThat(DelayBucket.roundUp(512)).isEqualTo(512);
+        assertThat(DelayBucket.roundUp(513)).isEqualTo(1024);
     }
 
     // ---------------------------------------------------------------------------------------------

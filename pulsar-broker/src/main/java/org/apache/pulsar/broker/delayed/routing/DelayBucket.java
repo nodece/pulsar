@@ -1,0 +1,249 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pulsar.broker.delayed.routing;
+
+import it.unimi.dsi.fastutil.longs.Long2ObjectRBTreeMap;
+import java.util.concurrent.CompletableFuture;
+import org.apache.bookkeeper.mledger.ManagedLedger;
+import org.apache.pulsar.common.util.collections.LongBitmap;
+import org.apache.pulsar.common.util.collections.LongBitmaps;
+
+/**
+ * One delay bucket: its managed ledger plus the time-bucketed bitmap index and watermark.
+ *
+ * <p>The index granularity is 512ms (a power of two), decoupled from the tick; the strict round-up
+ * key guarantees entries are never delivered early.
+ */
+final class DelayBucket {
+
+    /** Index bucket granularity: 512ms (power of two), decoupled from the tick. */
+    static final int GRANULARITY_BITS = 9;
+    static final long GRANULARITY_MS = 1L << GRANULARITY_BITS;
+
+    final long seq;
+    final ManagedLedger ledger;
+    /** bucketTs -> delayLedgerId -> entryId bitmap. Guarded by this. */
+    final Long2ObjectRBTreeMap<Long2ObjectRBTreeMap<LongBitmap>> index =
+            new Long2ObjectRBTreeMap<>();
+    long minDeliverAt = Long.MAX_VALUE;
+    long maxDeliverAt = Long.MIN_VALUE;
+    /** Highest fully drained 512ms key whose rewrites are checkpoint-durable. */
+    volatile long drainedThroughBucketTs;
+    volatile boolean sealed;
+    /** When the watermark last failed to advance (ms), or -1 while it is making progress. */
+    volatile long stalledSince = -1;
+    /** True while this bucket's surviving long tail is being migrated to a fresh bucket. */
+    volatile boolean compacting;
+    /** True while the index is resident; false for a cold (spilled) sealed bucket. */
+    volatile boolean indexLoaded = true;
+    /** First 512ms key covered by the index while it is cold (valid when !indexLoaded). */
+    long pendingFirstTs = Long.MAX_VALUE;
+    /** Bytes of pending entries owned by this bucket: exact while loaded, estimate while cold. */
+    long pendingBytes;
+    /** In-flight lazy load of a cold bucket's index. Guarded by this. */
+    CompletableFuture<Void> pendingLoad;
+    /** True while a memory-cap eviction is spilling this bucket's index. */
+    volatile boolean evictionPending;
+    /** Appends that are durable but not yet indexed. Guarded by this. */
+    private long inflightAppends;
+    /** True while a reclaim is durably dropping the bucket from the registry. Guarded by this. */
+    private boolean reclaiming;
+
+    final long createdAt = System.currentTimeMillis();
+
+    DelayBucket(long seq, ManagedLedger ledger) {
+        this.seq = seq;
+        this.ledger = ledger;
+    }
+
+    synchronized void addIndex(long deliverAt, long ledgerId, long entryId) {
+        index.computeIfAbsent(roundUp(deliverAt), k -> new Long2ObjectRBTreeMap<>())
+                .computeIfAbsent(ledgerId, k -> LongBitmaps.create()).checkedAdd(entryId);
+        minDeliverAt = Math.min(minDeliverAt, deliverAt);
+        maxDeliverAt = Math.max(maxDeliverAt, deliverAt);
+    }
+
+    synchronized void reinsert(Popped pop) {
+        index.computeIfAbsent(pop.bucketTs(), k -> new Long2ObjectRBTreeMap<>())
+                .computeIfAbsent(pop.ledgerId(), k -> LongBitmaps.create())
+                .checkedAdd(pop.entryId());
+    }
+
+    synchronized long firstBucketTs() {
+        if (!indexLoaded) {
+            return pendingFirstTs;
+        }
+        return index.isEmpty() ? Long.MAX_VALUE : index.firstLongKey();
+    }
+
+    synchronized boolean hasPendingEntries() {
+        return indexLoaded ? !index.isEmpty() : pendingFirstTs != Long.MAX_VALUE;
+    }
+
+    /** Tracks the bytes of entries this bucket owns (framed length, pending rewrite). */
+    synchronized void addPendingBytes(long delta) {
+        pendingBytes += delta;
+    }
+
+    /** Restores a spilled sealed bucket metadata-only: no scan, the index stays unloaded. */
+    synchronized void restoreCold(long minDeliverAt, long maxDeliverAt, long bytes) {
+        indexLoaded = false;
+        this.minDeliverAt = minDeliverAt;
+        this.maxDeliverAt = maxDeliverAt;
+        pendingFirstTs = roundUp(minDeliverAt);
+        pendingBytes = bytes;
+    }
+
+    /**
+     * Freezes a loaded sealed bucket for spilling when it is not yet due. Returns the captured
+     * bounds/bytes/cardinality, or null when the bucket must stay resident.
+     */
+    synchronized EvictionPlan beginEviction(long now) {
+        if (!indexLoaded || evictionPending || compacting || reclaiming || inflightAppends > 0
+                || !sealed || index.isEmpty() || firstBucketTs() <= now) {
+            return null;
+        }
+        evictionPending = true;
+        return new EvictionPlan(minDeliverAt, maxDeliverAt, pendingBytes, indexCardinality());
+    }
+
+    /** Spills the index once its cold estimate is durable; the bytes stay globally accounted. */
+    synchronized void evictIndex(long minDeliverAt, long maxDeliverAt, long bytes) {
+        index.clear();
+        indexLoaded = false;
+        this.minDeliverAt = minDeliverAt;
+        this.maxDeliverAt = maxDeliverAt;
+        pendingFirstTs = roundUp(minDeliverAt);
+        pendingBytes = bytes;
+        evictionPending = false;
+    }
+
+    synchronized void abortEviction() {
+        evictionPending = false;
+    }
+
+    /** Number of entries currently in the in-memory index (all 512ms buckets). */
+    synchronized long indexCardinality() {
+        long count = 0;
+        for (Long2ObjectRBTreeMap<LongBitmap> byLedger : index.values()) {
+            for (LongBitmap bitmap : byLedger.values()) {
+                count += bitmap.cardinality();
+            }
+        }
+        return count;
+    }
+
+    /** Reserves an in-flight append slot; false when frozen for compaction. */
+    synchronized boolean beginAppend() {
+        if (compacting) {
+            return false;
+        }
+        inflightAppends++;
+        return true;
+    }
+
+    synchronized void endAppend() {
+        inflightAppends--;
+    }
+
+    /**
+     * Reclaim is decided atomically against the index and the in-flight appends: a bucket
+     * with a durable-but-unindexed append must survive, or that entry would be deleted
+     * with the bucket.
+     */
+    synchronized boolean readyToReclaim() {
+        // A cold bucket is never reclaimed on its empty (unloaded) index: it must be loaded
+        // and found fully drained, or its pending entries would be deleted unseen.
+        return indexLoaded && sealed && !reclaiming && !compacting && !evictionPending
+                && index.isEmpty() && inflightAppends == 0
+                && drainedThroughBucketTs >= roundUp(maxDeliverAt);
+    }
+
+    /**
+     * Starts compaction when this sealed bucket keeps almost nothing alive: fewer than
+     * {@code minAliveRatio} of the entries it ever held remain pending. A ratio <= 0 disables
+     * compaction; a bucket that is already compacted (or still mostly live) declines.
+     */
+    synchronized boolean beginCompacting(double minAliveRatio) {
+        // An in-flight append may still index into this bucket after the snapshot is taken;
+        // freezing now would let the migration miss it and delete the entry with the source.
+        if (compacting || !sealed || index.isEmpty() || inflightAppends > 0
+                || minAliveRatio <= 0) {
+            return false;
+        }
+        long alive = 0;
+        for (var byLedger : index.values()) {
+            for (LongBitmap bitmap : byLedger.values()) {
+                alive += bitmap.cardinality();
+            }
+        }
+        long total = ledger.getNumberOfEntries();
+        if (total <= 0 || alive >= minAliveRatio * total) {
+            return false;
+        }
+        compacting = true;
+        return true;
+    }
+
+    synchronized void endCompacting() {
+        compacting = false;
+    }
+
+    synchronized boolean beginReclaim() {
+        if (reclaiming) {
+            return false;
+        }
+        reclaiming = true;
+        return true;
+    }
+
+    synchronized void abortReclaim() {
+        reclaiming = false;
+    }
+
+    synchronized boolean trySeal(int maxEntries, long maxBytes, long maxAgeMillis, long now) {
+        if (sealed) {
+            return false;
+        }
+        if (ledger.getNumberOfEntries() < maxEntries
+                && ledger.getTotalSize() < maxBytes
+                && now - createdAt < maxAgeMillis) {
+            return false;
+        }
+        sealed = true;
+        return true;
+    }
+
+    /** Strict round-up to the 512ms bucket key: never delivers early. */
+    static long roundUp(long deliverAt) {
+        long rounded = deliverAt + (GRANULARITY_MS - 1);
+        if (rounded < deliverAt) {
+            return Long.MAX_VALUE;
+        }
+        return (rounded >> GRANULARITY_BITS) << GRANULARITY_BITS;
+    }
+}
+
+/** One popped index entry within a drain round. */
+record Popped(long bucketTs, long ledgerId, long entryId) {
+}
+
+/** Captured state of a bucket about to be spilled cold (bounds, bytes, index size). */
+record EvictionPlan(long minDeliverAt, long maxDeliverAt, long bytes, long cardinality) {
+}

@@ -150,7 +150,7 @@ public class DelayWriteRoutingIntegrationTest extends BrokerTestBase {
         // The delay storage is cleared and its registry reset before the business ledger truncate.
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
                 assertThat(businessLedger.getProperties().get(TopicDelayRouter.REGISTRY_PROPERTY))
-                        .isEqualTo(TopicDelayRouter.Registry.INITIAL));
+                        .isEqualTo(BucketRegistry.INITIAL));
         // The pending delayed message must never surface, even past its original due time.
         assertThat(consumer.receive(7000, TimeUnit.MILLISECONDS)).isNull();
     }
