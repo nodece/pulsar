@@ -500,6 +500,13 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + " Set to 0 to keep every index resident (experimental).")
     private int delayedDeliveryWriteRoutingMaxInMemoryIndexEntries = 500_000;
 
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum number of index keys packed into one segment entry when a sealed"
+                    + " delay-routing bucket persists its index. A sealed bucket's index is split"
+                    + " into segments so recovery and lazy loading touch only the part that is due."
+                    + " Set to 0 to persist the whole index as a single snapshot entry (experimental).")
+    private int delayedDeliveryWriteRoutingIndexSegmentEntries = 5000;
+
     @FieldContext(category = CATEGORY_SERVER, doc = """
             Class name of the factory that implements the delayed deliver tracker.
             If value is "org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory", \

@@ -171,6 +171,13 @@ public final class TopicDelayRouter implements AutoCloseable {
      */
     private final int maxInMemoryIndexEntries;
 
+    /**
+     * Maximum number of index keys packed into one persisted segment entry. Splitting a sealed
+     * bucket's index lets recovery restore metadata-only and load just the due segments; 0 packs
+     * the whole index into a single entry (the version-1 snapshot).
+     */
+    private final int indexSegmentEntries;
+
     /** True while one bucket is being compacted; compaction is single-flight. Guarded by this. */
     private boolean compactionInFlight;
     /** Target opened by the in-flight compaction (not yet in {@link #buckets}). Guarded by this. */
@@ -264,8 +271,14 @@ public final class TopicDelayRouter implements AutoCloseable {
      */
     static final byte SNAPSHOT_MARKER = (byte) 0xF0;
 
-    /** Snapshot entry format version written by {@link #buildSnapshotEntry}. */
+    /** Snapshot entry format version written by {@link #buildSnapshotEntry} (whole index). */
     static final int SNAPSHOT_VERSION = 1;
+
+    /** Index-segment entry format version written when the index is persisted as segments. */
+    static final int SEGMENT_VERSION = 2;
+
+    /** Segment manifest entry format version listing a bucket's persisted index segments. */
+    static final int SNAPSHOT_MANIFEST_VERSION = 3;
 
     /**
      * Read-ahead cache: entries of the earliest due key read before the drain pops them. Guarded
@@ -320,6 +333,9 @@ public final class TopicDelayRouter implements AutoCloseable {
         // 0 is a meaningful value here ("keep everything resident"): do not fall back to a default.
         this.maxInMemoryIndexEntries =
                 config.getDelayedDeliveryWriteRoutingMaxInMemoryIndexEntries();
+        // 0 is a meaningful value here too ("single-entry snapshot"): do not fall back.
+        this.indexSegmentEntries =
+                Math.max(0, config.getDelayedDeliveryWriteRoutingIndexSegmentEntries());
         this.executor = pulsar.getExecutor();
         // The raw topic name carries a "persistent://" scheme whose "//" would create an empty
         // (illegal) path segment in the metadata store — use the scheme-free encoding instead.
@@ -409,19 +425,28 @@ public final class TopicDelayRouter implements AutoCloseable {
                 boolean sealed = registry.sealed.contains(seq);
                 long[] meta = registry.sealedMeta.get(seq);
                 long[] snapshot = sealed ? registry.snapshots.get(seq) : null;
+                long[] segments = sealed ? registry.segments.get(seq) : null;
                 opens.add(openBucket(seq).thenCompose(bucket -> {
                     buckets.put(seq, bucket);
                     bucket.drainedThroughBucketTs = drainedThrough;
                     bucket.sealed = sealed;
                     stats.bucketRecovered();
+                    if (segments != null) {
+                        // The index was persisted as segments plus a manifest. Restore it
+                        // metadata-only from the registry aggregate: zero bucket reads. Each
+                        // segment is read lazily when its leading key comes due.
+                        bucket.restoreSegments(segments[0], segments[1], segments[2], segments[3]);
+                        pendingDelayedBytes.addAndGet(segments[3]);
+                        return CompletableFuture.completedFuture(null);
+                    }
                     if (snapshot != null) {
                         bucket.restoreSnapshotRef(snapshot[0], snapshot[1]);
                     }
                     if (sealed && meta != null) {
                         // The index was spilled to the bucket ledger before the unload. Keep it
                         // cold (metadata only) and load it lazily once it approaches due, from
-                        // the snapshot when one exists, so recovery of a topic with many
-                        // far-future buckets stays cheap.
+                        // the snapshot or segments when they exist, so recovery of a topic with
+                        // many far-future buckets stays cheap.
                         bucket.restoreCold(meta[0], meta[1], meta[2]);
                         pendingDelayedBytes.addAndGet(meta[2]);
                         return CompletableFuture.completedFuture(null);
@@ -659,6 +684,213 @@ public final class TopicDelayRouter implements AutoCloseable {
             pending.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
         });
         return pending;
+    }
+
+    /**
+     * Lazily loads a segmented bucket's index up to {@code cutoff}: decodes the manifest once, then
+     * reads the segments whose leading key is due, oldest first. Single-flight per bucket. Any
+     * decode or read failure falls back to a full scan so a corrupt snapshot can never lose entries.
+     */
+    private CompletableFuture<Void> loadDueSegments(DelayBucket bucket, long cutoff) {
+        CompletableFuture<Void> pending;
+        synchronized (bucket) {
+            if (bucket.indexLoaded) {
+                return CompletableFuture.completedFuture(null);
+            }
+            if (bucket.pendingLoad != null) {
+                return bucket.pendingLoad;
+            }
+            pending = new CompletableFuture<>();
+            bucket.pendingLoad = pending;
+        }
+        CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
+        if (bucket.needsManifest()) {
+            chain = chain.thenCompose(__ -> decodeManifest(bucket));
+        }
+        chain = chain.thenCompose(__ -> loadSegmentsIfNeeded(bucket, cutoff))
+                .exceptionallyCompose(ex -> fallbackScan(bucket, ex, "segment"));
+        chain.whenComplete((__, ex) -> {
+            synchronized (bucket) {
+                bucket.pendingLoad = null;
+            }
+            if (ex == null) {
+                pending.complete(null);
+            } else {
+                pending.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
+            }
+        });
+        return pending;
+    }
+
+    /**
+     * Loads the due segments unless the resident part of the index already has an entry to deliver
+     * this round. Skipping lets the drain consume what is loaded first, then load the next segment
+     * on the following tick, bounding the resident index to roughly one segment past the cursor.
+     */
+    private CompletableFuture<Void> loadSegmentsIfNeeded(DelayBucket bucket, long cutoff) {
+        if (closed.get() || bucket.indexLoaded || bucket.hasDueLoadedKey(cutoff)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return loadSegmentsSerially(bucket, new ArrayList<>(bucket.duePendingSegments(cutoff)), 0);
+    }
+
+    private CompletableFuture<Void> loadSegmentsSerially(DelayBucket bucket,
+            List<SegmentRef> due, int idx) {
+        if (closed.get() || bucket.indexLoaded || idx >= due.size()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        SegmentRef segment = due.get(idx);
+        return loadSegment(bucket, segment)
+                .thenCompose(__ -> loadSegmentsSerially(bucket, due, idx + 1));
+    }
+
+    /** Reads and decodes one index segment; on success drops it from the pending list. */
+    private CompletableFuture<Void> loadSegment(DelayBucket bucket, SegmentRef segment) {
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        readEntry(bucket.ledger, PositionFactory.create(segment.ledgerId(), segment.entryId()))
+                .thenAccept(entry -> {
+                    try {
+                        decodeSegment(bucket, entry.getDataBuffer(), segment);
+                        bucket.removePendingSegment(segment);
+                        done.complete(null);
+                    } catch (Throwable t) {
+                        done.completeExceptionally(t);
+                    } finally {
+                        entry.release();
+                    }
+                })
+                .whenComplete((__, ex) -> {
+                    if (ex != null && !done.isDone()) {
+                        done.completeExceptionally(ex);
+                    }
+                });
+        return done;
+    }
+
+    /**
+     * Reads a bucket's segment manifest, records the declared segment bytes as the byte-account
+     * basis, and installs the pending segments. A read or decode failure falls back to a full scan.
+     */
+    private CompletableFuture<Void> decodeManifest(DelayBucket bucket) {
+        long ledgerId = bucket.manifestLedgerId();
+        long entryId = bucket.manifestEntryId();
+        return readEntry(bucket.ledger, PositionFactory.create(ledgerId, entryId))
+                .thenCompose(entry -> {
+                    List<SegmentRef> parsed;
+                    try {
+                        parsed = decodeManifestEntry(entry.getDataBuffer());
+                    } finally {
+                        entry.release();
+                    }
+                    // Rebase the pending-byte account to the declared segment total. This keeps
+                    // the per-segment (E - D) correction exact whether the bucket came from the
+                    // registry aggregate or from an in-memory eviction (which stored the live
+                    // bytes rather than the snapshot's declared ones).
+                    long declared = 0;
+                    for (SegmentRef segment : parsed) {
+                        declared += segment.bytes();
+                    }
+                    long prior;
+                    synchronized (bucket) {
+                        prior = bucket.pendingBytes;
+                        bucket.rebaseSegments(declared);
+                    }
+                    pendingDelayedBytes.addAndGet(declared - prior);
+                    bucket.setPendingSegments(parsed);
+                    return CompletableFuture.<Void>completedFuture(null);
+                })
+                .exceptionallyCompose(ex -> fallbackScan(bucket, ex, "manifest"));
+    }
+
+    /** Decodes {@code [0xF0][version 3][segmentCount]} then per segment {firstKey,bytes,pos}. */
+    private static List<SegmentRef> decodeManifestEntry(ByteBuf buf) {
+        if (buf.readableBytes() < 6 || buf.readByte() != SNAPSHOT_MARKER) {
+            throw new IllegalStateException("Not a delay index segment manifest");
+        }
+        int version = buf.readUnsignedByte();
+        if (version != SNAPSHOT_MANIFEST_VERSION) {
+            throw new IllegalStateException(
+                    "Unsupported delay index segment manifest version " + version);
+        }
+        int segmentCount = buf.readInt();
+        List<SegmentRef> segments = new ArrayList<>(segmentCount);
+        for (int i = 0; i < segmentCount; i++) {
+            long firstKey = buf.readLong();
+            long bytes = buf.readLong();
+            long ledgerId = buf.readLong();
+            long entryId = buf.readLong();
+            segments.add(new SegmentRef(firstKey, bytes, ledgerId, entryId));
+        }
+        return segments;
+    }
+
+    /**
+     * Decodes one index segment into the bucket index. Keys the watermark already covers are
+     * filtered out and counted out of the declared segment bytes in a single correction after a
+     * successful decode, so a mid-segment failure only needs the partial index discarded.
+     */
+    private void decodeSegment(DelayBucket bucket, ByteBuf buf, SegmentRef segment) {
+        if (buf.readableBytes() < 18 || buf.readByte() != SNAPSHOT_MARKER) {
+            throw new IllegalStateException("Not a delay index segment");
+        }
+        int version = buf.readUnsignedByte();
+        if (version != SEGMENT_VERSION) {
+            throw new IllegalStateException("Unsupported delay index segment version " + version);
+        }
+        long firstKey = buf.readLong();
+        if (firstKey != segment.firstKey()) {
+            throw new IllegalStateException("Delay index segment first key mismatch: " + firstKey
+                    + " != " + segment.firstKey());
+        }
+        int keyCount = buf.readInt();
+        long drainedThrough = bucket.drainedThroughBucketTs;
+        long decodedBytes = 0;
+        for (int i = 0; i < keyCount; i++) {
+            long key = buf.readLong();
+            long bytes = buf.readLong();
+            int ledgerCount = buf.readInt();
+            Long2ObjectRBTreeMap<LongBitmap> byLedger = new Long2ObjectRBTreeMap<>();
+            for (int j = 0; j < ledgerCount; j++) {
+                long ledgerId = buf.readLong();
+                int length = buf.readInt();
+                byLedger.put(ledgerId, LongBitmaps.deserialize(buf.readSlice(length)));
+            }
+            if (key <= drainedThrough) {
+                continue;
+            }
+            bucket.restoreSnapshotKey(key, byLedger, bytes, false);
+            decodedBytes += bytes;
+        }
+        // Replace this segment's declared bytes with the bytes it actually restored. The bucket
+        // total (and the global counter) only move by the difference, so the account stays exact.
+        long delta = decodedBytes - segment.bytes();
+        bucket.addPendingBytes(delta);
+        pendingDelayedBytes.addAndGet(delta);
+    }
+
+    /**
+     * Discards a partial index and rescans the whole bucket after a failed manifest/segment read.
+     * The partial bytes this bucket had added to the global counter are removed and replaced by
+     * the exact scanned bytes, and the index is marked fully loaded so loading is not retried.
+     */
+    private CompletableFuture<Void> fallbackScan(DelayBucket bucket, Throwable ex, String what) {
+        long partial;
+        synchronized (bucket) {
+            partial = bucket.pendingBytes;
+            bucket.resetIndex();
+        }
+        pendingDelayedBytes.addAndGet(-partial);
+        if (closed.get()) {
+            return FutureUtil.failedFuture(ex);
+        }
+        log.warn().attr("topic", topic.getName()).attr("bucket", bucket.seq)
+                .exceptionMessage(ex)
+                .log("Failed to load a delay bucket index " + what + "; rescanning");
+        return scanBucket(bucket, bucket.drainedThroughBucketTs).thenRun(() -> {
+            synchronized (bucket) {
+                bucket.pendingSegmentsLoaded();
+            }
+        });
     }
 
     // --------------------------------------------------------------------------------------------
@@ -1103,8 +1335,24 @@ public final class TopicDelayRouter implements AutoCloseable {
      * (its first key has now come due). The load is single-flight: a concurrent visit shares it.
      */
     private CompletableFuture<Void> drainBucket(DelayBucket bucket, long cutoff, AtomicLong floor) {
-        return ensureIndexLoaded(bucket)
+        return ensureDueIndexLoaded(bucket, cutoff)
                 .thenCompose(__ -> drainLoadedBucket(bucket, cutoff, floor));
+    }
+
+    /**
+     * Makes the bucket ready to drain up to {@code cutoff}. A segmented bucket loads only the
+     * segments whose leading key is already due; a version-1 or cold-scanned bucket loads the
+     * whole index. The due-segment path also skips further loading once the resident part already
+     * holds an entry to deliver, so a long run of due segments drains a bounded batch per round.
+     */
+    private CompletableFuture<Void> ensureDueIndexLoaded(DelayBucket bucket, long cutoff) {
+        if (bucket.indexLoaded) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (bucket.manifestEntryId() < 0) {
+            return ensureIndexLoaded(bucket);
+        }
+        return loadDueSegments(bucket, cutoff);
     }
 
     private CompletableFuture<Void> drainLoadedBucket(DelayBucket bucket, long cutoff, AtomicLong floor) {
@@ -1203,7 +1451,10 @@ public final class TopicDelayRouter implements AutoCloseable {
                         // index: a budget-limited round can leave a key partially drained, and a
                         // previous failure round can have raised the in-memory watermark into it.
                         // Advancing anyway would make recovery skip the un-rewritten remainder.
-                        advanced = bucket.index.isEmpty() || bucket.index.firstLongKey() > candidate;
+                        // It must also stop short of the next unloaded segment, or its keys would
+                        // be filtered as already drained when the segment is finally read.
+                        advanced = (bucket.index.isEmpty() || bucket.index.firstLongKey() > candidate)
+                                && candidate < bucket.nextPendingSegmentKey();
                         if (advanced) {
                             bucket.drainedThroughBucketTs = candidate;
                             bucket.stalledSince = -1;
@@ -1643,15 +1894,30 @@ public final class TopicDelayRouter implements AutoCloseable {
     // --------------------------------------------------------------------------------------------
 
     /**
-     * Persists the in-memory index of a sealed bucket as one marked entry in its own ledger, so
-     * recovery decodes it instead of scanning the bucket ledger. Captured only while the bucket is
-     * quiescent (sealed, loaded, no append, pop or eviction in flight), so the index cannot change
-     * while it is written. The registry records the entry only after its append is durable; a
-     * failed attempt releases the freeze and is retried on a later tick, and a full scan stays
-     * correct in the meantime.
+     * Persists the in-memory index of a sealed bucket as marked entries in its own ledger, so
+     * recovery decodes it instead of scanning the bucket ledger. With a segment size configured the
+     * index is split into segments plus a manifest and recovery restores it metadata-only; with
+     * {@code indexSegmentEntries == 0} it is written as one whole-index snapshot entry. Captured
+     * only while the bucket is quiescent (sealed, loaded, not yet due, no append/pop/eviction in
+     * flight), so the index cannot change while it is written. The registry records the manifest
+     * (or snapshot) only after its append is durable; a failed attempt releases the freeze and is
+     * retried on a later tick, and a full scan stays correct in the meantime.
      */
     private void maybeSnapshot(DelayBucket bucket) {
-        if (closed.get() || !bucket.beginSnapshot()) {
+        if (closed.get()) {
+            return;
+        }
+        // The segmented write spans several appends while the bucket is frozen. Skipping a bucket
+        // that is already due avoids holding a live delivery back across those appends; the single
+        // whole-index snapshot is one append and needs no such guard.
+        if (indexSegmentEntries > 0 && bucket.firstBucketTs() <= System.currentTimeMillis()) {
+            return;
+        }
+        if (!bucket.beginSnapshot()) {
+            return;
+        }
+        if (indexSegmentEntries > 0) {
+            writeSegmentedSnapshot(bucket);
             return;
         }
         ByteBuf snapshot;
@@ -1715,6 +1981,205 @@ public final class TopicDelayRouter implements AutoCloseable {
                 }
             }
             return out;
+        }
+    }
+
+    /**
+     * Persists the frozen index as a run of segment entries plus a manifest. Segments are appended
+     * in key order and the manifest (which records each segment's position) only after all of them
+     * are durable; the registry records the manifest afterwards. A crash at any point leaves only
+     * unreferenced segment entries, which the scanner skips by marker.
+     */
+    private void writeSegmentedSnapshot(DelayBucket bucket) {
+        List<SegmentPlan> plans;
+        try {
+            plans = captureSegments(bucket);
+        } catch (Throwable t) {
+            bucket.abortSnapshot();
+            log.warn().attr("topic", topic.getName()).attr("bucket", bucket.seq)
+                    .exceptionMessage(t).log("Failed to capture a delay bucket index segments");
+            return;
+        }
+        if (plans.isEmpty()) {
+            // beginSnapshot required a non-empty index, so this is defensive only.
+            bucket.abortSnapshot();
+            return;
+        }
+        long firstKey = plans.get(0).firstKey();
+        long totalBytes = 0;
+        for (SegmentPlan plan : plans) {
+            totalBytes += plan.bytes();
+        }
+        appendSegmentChain(bucket, plans, 0, new ArrayList<>(plans.size()), firstKey, totalBytes);
+    }
+
+    /**
+     * Serializes the frozen index into segment buffers of at most {@link #indexSegmentEntries}
+     * keys. Runs under the bucket freeze, so the index and its per-key bytes cannot change while
+     * it is captured.
+     */
+    private List<SegmentPlan> captureSegments(DelayBucket bucket) {
+        synchronized (bucket) {
+            List<SegmentPlan> plans = new ArrayList<>();
+            ByteBuf out = null;
+            int keyCount = 0;
+            long firstKey = 0;
+            long segmentBytes = 0;
+            try {
+                for (var tsEntry : bucket.index.long2ObjectEntrySet()) {
+                    long key = tsEntry.getLongKey();
+                    if (out == null) {
+                        out = newSegmentBuffer();
+                        firstKey = key;
+                    }
+                    out.writeLong(key);
+                    out.writeLong(bucket.keyBytes(key));
+                    Long2ObjectRBTreeMap<LongBitmap> byLedger = tsEntry.getValue();
+                    out.writeInt(byLedger.size());
+                    for (var bitmapEntry : byLedger.long2ObjectEntrySet()) {
+                        byte[] bitmap = bitmapEntry.getValue().serialize();
+                        out.writeLong(bitmapEntry.getLongKey());
+                        out.writeInt(bitmap.length);
+                        out.writeBytes(bitmap);
+                    }
+                    keyCount++;
+                    segmentBytes += bucket.keyBytes(key);
+                    if (keyCount >= indexSegmentEntries) {
+                        plans.add(new SegmentPlan(flushSegment(out, firstKey, keyCount), firstKey,
+                                segmentBytes));
+                        out = null;
+                        keyCount = 0;
+                        segmentBytes = 0;
+                    }
+                }
+                if (out != null) {
+                    plans.add(new SegmentPlan(flushSegment(out, firstKey, keyCount), firstKey,
+                            segmentBytes));
+                }
+                return plans;
+            } catch (Throwable t) {
+                // Release the in-progress buffer and any already captured ones before propagating.
+                if (out != null) {
+                    out.release();
+                }
+                releasePlansFrom(plans, 0);
+                throw t;
+            }
+        }
+    }
+
+    /** Reserves the segment header so it can be patched with the first key and key count. */
+    private static ByteBuf newSegmentBuffer() {
+        ByteBuf out = Unpooled.buffer();
+        out.writeByte(SNAPSHOT_MARKER);
+        out.writeByte(SEGMENT_VERSION);
+        out.writeLong(0);   // first key, patched by flushSegment
+        out.writeInt(0);    // key count, patched by flushSegment
+        return out;
+    }
+
+    /** Patches a segment header with its first key and key count. */
+    private static ByteBuf flushSegment(ByteBuf out, long firstKey, int keyCount) {
+        out.setLong(2, firstKey);
+        out.setInt(10, keyCount);
+        return out;
+    }
+
+    /**
+     * Appends the captured segments in order, releasing each buffer once its position is known.
+     * Any failure releases the remaining buffers and releases the freeze for a later retry.
+     */
+    private void appendSegmentChain(DelayBucket bucket, List<SegmentPlan> plans, int idx,
+            List<Position> positions, long firstKey, long totalBytes) {
+        if (closed.get()) {
+            releasePlansFrom(plans, idx);
+            bucket.abortSnapshot();
+            return;
+        }
+        if (idx >= plans.size()) {
+            writeManifest(bucket, plans, positions, firstKey, totalBytes);
+            return;
+        }
+        SegmentPlan plan = plans.get(idx);
+        CompletableFuture<Position> added;
+        try {
+            added = addEntry(bucket.ledger, plan.data());
+        } catch (Throwable t) {
+            // The buffer never reached the ledger; release it and the rest, then retry later.
+            plan.data().release();
+            releasePlansFrom(plans, idx + 1);
+            bucket.abortSnapshot();
+            return;
+        }
+        added.whenComplete((position, ex) -> {
+            plan.data().release();
+            if (ex != null) {
+                releasePlansFrom(plans, idx + 1);
+                bucket.abortSnapshot();
+                log.warn().attr("topic", topic.getName()).attr("bucket", bucket.seq)
+                        .exceptionMessage(ex)
+                        .log("Failed to append a delay index segment; retrying later");
+                return;
+            }
+            positions.add(position);
+            appendSegmentChain(bucket, plans, idx + 1, positions, firstKey, totalBytes);
+        });
+    }
+
+    /** Appends the manifest referencing every durable segment, then records it in the registry. */
+    private void writeManifest(DelayBucket bucket, List<SegmentPlan> plans, List<Position> positions,
+            long firstKey, long totalBytes) {
+        ByteBuf manifest;
+        try {
+            manifest = buildSegmentManifest(plans, positions);
+        } catch (Throwable t) {
+            bucket.abortSnapshot();
+            log.warn().attr("topic", topic.getName()).attr("bucket", bucket.seq)
+                    .exceptionMessage(t).log("Failed to build a delay index segment manifest");
+            return;
+        }
+        CompletableFuture<Position> added;
+        try {
+            added = addEntry(bucket.ledger, manifest);
+        } catch (Throwable t) {
+            manifest.release();
+            bucket.abortSnapshot();
+            return;
+        }
+        added.whenComplete((position, ex) -> {
+            manifest.release();
+            if (ex != null) {
+                bucket.abortSnapshot();
+                log.warn().attr("topic", topic.getName()).attr("bucket", bucket.seq)
+                        .exceptionMessage(ex)
+                        .log("Failed to append a delay index segment manifest; retrying later");
+                return;
+            }
+            bucket.segmentedSnapshotWritten(position.getLedgerId(), position.getEntryId());
+            updateRegistry(reg -> reg.withSegments(bucket.seq, position.getLedgerId(),
+                    position.getEntryId(), firstKey, totalBytes)).exceptionally(__ -> null);
+        });
+    }
+
+    /** Encodes {@code [0xF0][version 3][segmentCount]} then per segment {firstKey,bytes,pos}. */
+    private static ByteBuf buildSegmentManifest(List<SegmentPlan> plans, List<Position> positions) {
+        ByteBuf out = Unpooled.buffer();
+        out.writeByte(SNAPSHOT_MARKER);
+        out.writeByte(SNAPSHOT_MANIFEST_VERSION);
+        out.writeInt(plans.size());
+        for (int i = 0; i < plans.size(); i++) {
+            Position position = positions.get(i);
+            out.writeLong(plans.get(i).firstKey());
+            out.writeLong(plans.get(i).bytes());
+            out.writeLong(position.getLedgerId());
+            out.writeLong(position.getEntryId());
+        }
+        return out;
+    }
+
+    private static void releasePlansFrom(List<SegmentPlan> plans, int idx) {
+        for (int i = idx; i < plans.size(); i++) {
+            plans.get(i).data().release();
         }
     }
 

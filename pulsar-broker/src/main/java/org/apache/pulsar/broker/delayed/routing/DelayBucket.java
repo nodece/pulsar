@@ -18,8 +18,11 @@
  */
 package org.apache.pulsar.broker.delayed.routing;
 
+import io.netty.buffer.ByteBuf;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectRBTreeMap;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.pulsar.common.util.collections.LongBitmap;
@@ -73,6 +76,15 @@ final class DelayBucket {
     private long snapshotLedgerId = -1;
     /** True while a snapshot append/registration is in flight. Guarded by this. */
     volatile boolean snapshotPending;
+    /** Ledger of this bucket's index segment manifest, or -1. Guarded by this. */
+    private long manifestLedgerId = -1;
+    /** Entry of this bucket's index segment manifest, or -1. Guarded by this. */
+    private long manifestEntryId = -1;
+    /**
+     * Segments not yet loaded into the index, ordered by first key, or null when the manifest is
+     * not yet decoded or every segment is loaded. Guarded by this.
+     */
+    private List<SegmentRef> pendingSegments;
     /** True while a reclaim is durably dropping the bucket from the registry. Guarded by this. */
     private boolean reclaiming;
 
@@ -99,14 +111,23 @@ final class DelayBucket {
     }
 
     synchronized long firstBucketTs() {
-        if (!indexLoaded) {
-            return pendingFirstTs;
+        long loadedFirst = index.isEmpty() ? Long.MAX_VALUE : index.firstLongKey();
+        if (indexLoaded) {
+            return loadedFirst;
         }
-        return index.isEmpty() ? Long.MAX_VALUE : index.firstLongKey();
+        if (pendingSegments != null && !pendingSegments.isEmpty()) {
+            return Math.min(loadedFirst, pendingSegments.get(0).firstKey());
+        }
+        return Math.min(loadedFirst, pendingFirstTs);
     }
 
     synchronized boolean hasPendingEntries() {
-        return indexLoaded ? !index.isEmpty() : pendingFirstTs != Long.MAX_VALUE;
+        return indexLoaded ? !index.isEmpty() : firstBucketTs() != Long.MAX_VALUE;
+    }
+
+    /** True when the loaded part of the index already holds an entry due by {@code cutoff}. */
+    synchronized boolean hasDueLoadedKey(long cutoff) {
+        return !index.isEmpty() && index.firstLongKey() <= cutoff;
     }
 
     /** Tracks the bytes of entries this bucket owns (framed length, pending rewrite). */
@@ -138,9 +159,21 @@ final class DelayBucket {
     /** Restores one snapshot key into the index, with its captured pending bytes. */
     synchronized void restoreSnapshotKey(long key, Long2ObjectRBTreeMap<LongBitmap> byLedger,
             long bytes) {
+        restoreSnapshotKey(key, byLedger, bytes, true);
+    }
+
+    /**
+     * Restores one snapshot key into the index. When {@code countBytes} is false the key's byte
+     * total is recorded for later per-key settlement but not added to {@link #pendingBytes}; the
+     * segment loader adjusts the bucket total once after a whole segment is decoded.
+     */
+    synchronized void restoreSnapshotKey(long key, Long2ObjectRBTreeMap<LongBitmap> byLedger,
+            long bytes, boolean countBytes) {
         index.put(key, byLedger);
         keyBytes.put(key, bytes);
-        pendingBytes += bytes;
+        if (countBytes) {
+            pendingBytes += bytes;
+        }
         // Only the rounded key survived the snapshot, which is what reclaim compares against
         // ({@code roundUp(maxDeliverAt)}) and eviction stores as the cold estimate.
         minDeliverAt = Math.min(minDeliverAt, key);
@@ -151,6 +184,7 @@ final class DelayBucket {
     synchronized void resetIndex() {
         index.clear();
         keyBytes.clear();
+        pendingSegments = null;
         pendingBytes = 0;
         pendingFirstTs = Long.MAX_VALUE;
         minDeliverAt = Long.MAX_VALUE;
@@ -212,7 +246,7 @@ final class DelayBucket {
      * due time, so its bucket placement is free).
      */
     synchronized boolean beginAppend() {
-        if (compacting || snapshotPending || snapshotEntryId >= 0) {
+        if (compacting || snapshotPending || snapshotEntryId >= 0 || manifestEntryId >= 0) {
             return false;
         }
         inflightAppends++;
@@ -239,8 +273,8 @@ final class DelayBucket {
      */
     synchronized boolean beginSnapshot() {
         if (!sealed || !indexLoaded || snapshotPending || snapshotEntryId >= 0
-                || compacting || reclaiming || evictionPending || inflightAppends > 0
-                || pendingPops > 0 || index.isEmpty()) {
+                || manifestEntryId >= 0 || compacting || reclaiming || evictionPending
+                || inflightAppends > 0 || pendingPops > 0 || index.isEmpty()) {
             return false;
         }
         snapshotPending = true;
@@ -252,6 +286,13 @@ final class DelayBucket {
         snapshotPending = false;
         snapshotLedgerId = ledgerId;
         snapshotEntryId = entryId;
+    }
+
+    /** Records the durably appended segment manifest and releases the freeze. */
+    synchronized void segmentedSnapshotWritten(long ledgerId, long entryId) {
+        snapshotPending = false;
+        manifestLedgerId = ledgerId;
+        manifestEntryId = entryId;
     }
 
     synchronized void abortSnapshot() {
@@ -270,6 +311,92 @@ final class DelayBucket {
 
     synchronized long snapshotLedgerId() {
         return snapshotLedgerId;
+    }
+
+    /**
+     * Restores the segment manifest reference and cold accounting from the registry. The index
+     * stays unloaded; its segments are read lazily as their keys come due. {@code firstKey} is the
+     * first segment's leading key and seeds the next-due watermark.
+     */
+    synchronized void restoreSegments(long manifestLedgerId, long manifestEntryId,
+            long firstKey, long totalBytes) {
+        indexLoaded = false;
+        pendingSegments = null;
+        this.manifestLedgerId = manifestLedgerId;
+        this.manifestEntryId = manifestEntryId;
+        this.minDeliverAt = firstKey;
+        this.maxDeliverAt = Long.MIN_VALUE;
+        pendingFirstTs = firstKey;
+        pendingBytes = totalBytes;
+    }
+
+    synchronized long manifestLedgerId() {
+        return manifestLedgerId;
+    }
+
+    synchronized long manifestEntryId() {
+        return manifestEntryId;
+    }
+
+    /** True when the bucket is backed by a segment manifest that has not been decoded yet. */
+    synchronized boolean needsManifest() {
+        return manifestEntryId >= 0 && pendingSegments == null && !indexLoaded;
+    }
+
+    /** Marks the index fully loaded after a full-scan fallback replaced any segment state. */
+    synchronized void pendingSegmentsLoaded() {
+        pendingSegments = null;
+        indexLoaded = true;
+    }
+
+    /** Rebases the pending-byte account to the manifest's declared segment total (segment mode). */
+    synchronized void rebaseSegments(long declaredBytes) {
+        pendingBytes = declaredBytes;
+    }
+
+    /**
+     * Installs the decoded manifest's pending segments, ordered by first key. An empty manifest
+     * means nothing is left to load, so the index is immediately considered fully loaded.
+     */
+    synchronized void setPendingSegments(List<SegmentRef> segments) {
+        if (segments.isEmpty()) {
+            pendingSegments = null;
+            indexLoaded = true;
+        } else {
+            pendingSegments = new ArrayList<>(segments);
+        }
+    }
+
+    /** Pending segments whose leading key might hold entries due by {@code cutoff}, oldest first. */
+    synchronized List<SegmentRef> duePendingSegments(long cutoff) {
+        List<SegmentRef> due = new ArrayList<>();
+        if (pendingSegments != null) {
+            for (SegmentRef segment : pendingSegments) {
+                if (segment.firstKey() > cutoff) {
+                    break;
+                }
+                due.add(segment);
+            }
+        }
+        return due;
+    }
+
+    /** Leading key of the next not-yet-loaded segment, or {@link Long#MAX_VALUE} when none. */
+    synchronized long nextPendingSegmentKey() {
+        return pendingSegments != null && !pendingSegments.isEmpty()
+                ? pendingSegments.get(0).firstKey() : Long.MAX_VALUE;
+    }
+
+    /** Drops a loaded segment; the index becomes fully loaded once none stay pending. */
+    synchronized void removePendingSegment(SegmentRef segment) {
+        if (pendingSegments == null) {
+            return;
+        }
+        pendingSegments.remove(segment);
+        if (pendingSegments.isEmpty()) {
+            pendingSegments = null;
+            indexLoaded = true;
+        }
     }
 
     /**
@@ -293,7 +420,9 @@ final class DelayBucket {
     synchronized boolean beginCompacting(double minAliveRatio) {
         // An in-flight append may still index into this bucket after the snapshot is taken;
         // freezing now would let the migration miss it and delete the entry with the source.
-        if (compacting || !sealed || index.isEmpty() || inflightAppends > 0
+        // A partially loaded index is never compacted: migrating unseen segments would delete
+        // entries that never made it into the target bucket.
+        if (compacting || !sealed || !indexLoaded || index.isEmpty() || inflightAppends > 0
                 || snapshotPending || minAliveRatio <= 0) {
             return false;
         }
@@ -356,4 +485,12 @@ record Popped(long bucketTs, long ledgerId, long entryId) {
 
 /** Captured state of a bucket about to be spilled cold (bounds, bytes, index size). */
 record EvictionPlan(long minDeliverAt, long maxDeliverAt, long bytes, long cardinality) {
+}
+
+/** A persisted index segment: its leading key, declared bytes, and its entry within the bucket. */
+record SegmentRef(long firstKey, long bytes, long ledgerId, long entryId) {
+}
+
+/** A captured segment buffer about to be appended, with its leading key and declared bytes. */
+record SegmentPlan(ByteBuf data, long firstKey, long bytes) {
 }

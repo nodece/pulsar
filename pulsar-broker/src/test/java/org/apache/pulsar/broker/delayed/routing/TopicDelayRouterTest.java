@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Answers.RETURNS_SELF;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -116,6 +117,12 @@ public class TopicDelayRouterTest {
     private double compactionMinAliveRatio = 0.10;
     /** Overridable in-memory index cap; routers built after a test sets it inherit the value. */
     private int maxInMemoryIndexEntries = 500_000;
+    /**
+     * Overridable index-segment size; routers built after a test sets it inherit the value. The
+     * default 0 keeps the whole-index (version 1) snapshot path, so the snapshot tests exercise it;
+     * segmented tests raise it to a small value to force multiple segments.
+     */
+    private int indexSegmentEntries = 0;
 
     @BeforeMethod
     void setUp() throws Exception {
@@ -131,6 +138,7 @@ public class TopicDelayRouterTest {
         checkpointIds.set(100);
         compactionMinAliveRatio = 0.10;
         maxInMemoryIndexEntries = 500_000;
+        indexSegmentEntries = 0;
         executor = Executors.newSingleThreadScheduledExecutor();
         hostTimer = new HashedWheelTimer(new DefaultThreadFactory("test-delay-wheel"), 100,
                 TimeUnit.MILLISECONDS);
@@ -797,6 +805,134 @@ public class TopicDelayRouterTest {
     }
 
     @Test
+    public void registryRoundTripsIndexSegmentReferences() {
+        BucketRegistry parsed = BucketRegistry.parse(
+                "active=-1;sealed=1,2;ckpt=7;seg=1:300:5:1000:900,2:300:9:1500:400");
+        assertThat(parsed.segments.get(1L)).containsExactly(300, 5, 1000, 900);
+        assertThat(BucketRegistry.parse(parsed.encode()).segments.get(2L))
+                .containsExactly(300, 9, 1500, 400);
+        // The initial state still encodes without the optional seg section.
+        assertThat(BucketRegistry.parse(BucketRegistry.INITIAL).encode())
+                .isEqualTo(BucketRegistry.INITIAL);
+        // A reclaimed bucket takes its segment reference with it.
+        assertThat(parsed.withoutBucket(1L).segments).doesNotContainKey(1L);
+    }
+
+    @Test
+    public void sealedBucketPersistsIndexSegmentsAndRecoversWithoutReading() throws Exception {
+        indexSegmentEntries = 2; // three keys split into two segments
+        ScheduledExecutorService silent = mock(ScheduledExecutorService.class);
+        TopicDelayRouter local = newRouter(silent);
+        local.overrideBucketMaxEntriesForTest(3);
+        long base = System.currentTimeMillis();
+        long k1 = base + 2000;
+        long k2 = base + 2600;
+        long k3 = base + 3200;
+        long bytes = framedDelayed(k1, "a").length + framedDelayed(k2, "b").length
+                + framedDelayed(k3, "c").length;
+        local.append(k1, payload("a")).get(5, TimeUnit.SECONDS);
+        local.append(k2, payload("b")).get(5, TimeUnit.SECONDS);
+        local.append(k3, payload("c")).get(5, TimeUnit.SECONDS); // seals bucket 1
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY)
+                        .contains("seg=1:"));
+
+        // 3 frames, then 2 segment entries, then the manifest.
+        List<byte[]> store = mlStore.get(bucketName(1));
+        assertThat(store).hasSize(6);
+        assertThat(store.get(3)[0]).isEqualTo(TopicDelayRouter.SNAPSHOT_MARKER);
+        assertThat(store.get(3)[1]).isEqualTo((byte) TopicDelayRouter.SEGMENT_VERSION);
+        assertThat(store.get(4)[0]).isEqualTo(TopicDelayRouter.SNAPSHOT_MARKER);
+        assertThat(store.get(4)[1]).isEqualTo((byte) TopicDelayRouter.SEGMENT_VERSION);
+        assertThat(store.get(5)[0]).isEqualTo(TopicDelayRouter.SNAPSHOT_MARKER);
+        assertThat(store.get(5)[1]).isEqualTo((byte) TopicDelayRouter.SNAPSHOT_MANIFEST_VERSION);
+        local.close();
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+        ManagedLedger bucketLedger = ledgerMocks.get(bucketName(1));
+        // Metadata-only recovery: not one entry of the bucket ledger is read.
+        verify(bucketLedger, never()).asyncReadEntry(any(), any(), any());
+        verify(bucketLedger, never()).readEntriesRange(anyLong(), anyLong(), anyLong());
+        // The registry aggregate accounts the whole backlog before any segment is loaded.
+        assertThat(recovered.getPendingDelayedBytes()).isEqualTo(bytes);
+        recovered.close();
+    }
+
+    @Test
+    public void segmentedRecoveryLoadsOnlyDueSegmentsAndDeliversInOrder() throws Exception {
+        indexSegmentEntries = 2; // segment 1 holds k1,k2; segment 2 holds the far-future k3
+        TopicDelayRouter local = newRouter();
+        local.overrideBucketMaxEntriesForTest(3);
+        long base = System.currentTimeMillis();
+        long k1 = base + 1000;
+        long k2 = base + 1600;
+        long k3 = base + 60_000;
+        local.append(k1, payload("a")).get(5, TimeUnit.SECONDS);
+        local.append(k2, payload("b")).get(5, TimeUnit.SECONDS);
+        local.append(k3, payload("c")).get(5, TimeUnit.SECONDS); // seals bucket 1
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY)
+                        .contains("seg=1:"));
+        local.close();
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+
+        // The two due keys are delivered; only the manifest and the first segment are read.
+        ArgumentCaptor<ByteBuf> bodies = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(8000).times(2)).asyncAddEntry(bodies.capture(), any(), any());
+        assertThat(bodies.getAllValues()).extracting(this::payloadOf).containsExactly("a", "b");
+        ManagedLedger bucketLedger = ledgerMocks.get(bucketName(1));
+        verify(bucketLedger, times(2)).asyncReadEntry(any(), any(), any());
+        assertThat(recovered.hasPendingDelayedEntries()).isTrue();
+        recovered.close();
+    }
+
+    @Test
+    public void corruptedSegmentManifestFallsBackToAFullScan() throws Exception {
+        indexSegmentEntries = 2; // segment 1 holds k1,k2; segment 2 holds the far-future k3
+        TopicDelayRouter local = newRouter();
+        local.overrideBucketMaxEntriesForTest(3);
+        long base = System.currentTimeMillis();
+        long k1 = base + 1000;
+        long k2 = base + 1600;
+        long k3 = base + 60_000;
+        local.append(k1, payload("a")).get(5, TimeUnit.SECONDS);
+        local.append(k2, payload("b")).get(5, TimeUnit.SECONDS);
+        local.append(k3, payload("c")).get(5, TimeUnit.SECONDS);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY)
+                        .contains("seg=1:"));
+        local.close();
+
+        List<byte[]> store = mlStore.get(bucketName(1));
+        // Corrupt the manifest version: its lazy decode must fail and the bucket be rescanned.
+        byte[] corrupted = store.get(5).clone();
+        corrupted[1] = (byte) 0x7F;
+        store.set(5, corrupted);
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+
+        // Once due, the manifest read fails and the whole bucket is scanned; the two due keys are
+        // delivered and the far-future key stays pending with its exact frame bytes.
+        ArgumentCaptor<ByteBuf> bodies = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(businessLedger, timeout(8000).times(2)).asyncAddEntry(bodies.capture(), any(), any());
+        assertThat(bodies.getAllValues()).extracting(this::payloadOf).containsExactly("a", "b");
+        ManagedLedger bucketLedger = ledgerMocks.get(bucketName(1));
+        verify(bucketLedger, times(1)).asyncReadEntry(any(), any(), any()); // the failed manifest read
+        verify(bucketLedger, atLeast(1)).readEntriesRange(anyLong(), anyLong(), anyLong());
+        assertThat(recovered.getPendingDelayedBytes())
+                .isEqualTo(framedDelayed(k3, "c").length);
+        recovered.close();
+    }
+
+    @Test
     public void sealingClearsTheActivePointer() {
         BucketRegistry sealed = BucketRegistry.parse("active=1;sealed=;ckpt=-1").withSealed(1L);
         assertThat(sealed.activeSeq).isEqualTo(-1);
@@ -1104,6 +1240,7 @@ public class TopicDelayRouterTest {
         config.setDelayedDeliveryTickTimeMillis(100);
         config.setDelayedDeliveryWriteRoutingCompactionMinAliveRatio(compactionMinAliveRatio);
         config.setDelayedDeliveryWriteRoutingMaxInMemoryIndexEntries(maxInMemoryIndexEntries);
+        config.setDelayedDeliveryWriteRoutingIndexSegmentEntries(indexSegmentEntries);
         return config;
     }
 

@@ -53,6 +53,8 @@ public class DelayWriteRoutingIntegrationTest extends BrokerTestBase {
         conf.setMaxMessageSize(64 * 1024);
         // Small enough that two routed messages seal a bucket (and persist its index snapshot).
         conf.setDelayedDeliveryWriteRoutingBucketMaxEntries(2);
+        // One key per segment, so a sealed bucket with two distinct keys persists two segments.
+        conf.setDelayedDeliveryWriteRoutingIndexSegmentEntries(1);
         baseSetup();
     }
 
@@ -111,19 +113,20 @@ public class DelayWriteRoutingIntegrationTest extends BrokerTestBase {
                 .subscriptionName("sub")
                 .subscribe();
 
-        long deliverAt = System.currentTimeMillis() + 3000;
-        producer.newMessage().deliverAt(deliverAt)
+        // Distinct due keys (over one 512ms granularity apart) force one index segment each.
+        long base = System.currentTimeMillis();
+        producer.newMessage().deliverAt(base + 3000)
                 .value("a".getBytes(StandardCharsets.UTF_8)).send();
-        producer.newMessage().deliverAt(deliverAt)
+        producer.newMessage().deliverAt(base + 3600)
                 .value("b".getBytes(StandardCharsets.UTF_8)).send();
 
         PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
                 .getTopicIfExists(topic).get(10, TimeUnit.SECONDS).orElseThrow();
         ManagedLedger businessLedger = persistentTopic.getManagedLedger();
-        // The second routed message seals bucket 1, which persists its index as a snapshot.
+        // The second routed message seals bucket 1, which persists its index as segments + manifest.
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
                 assertThat(businessLedger.getProperties().get(TopicDelayRouter.REGISTRY_PROPERTY))
-                        .contains("sealed=1").contains("snap=1:"));
+                        .contains("sealed=1").contains("seg=1:"));
         assertThat(businessLedger.getNumberOfEntries()).isZero();
 
         // Unload and reopen the topic: recovery decodes the snapshot instead of scanning.

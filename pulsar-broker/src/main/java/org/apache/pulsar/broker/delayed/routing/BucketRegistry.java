@@ -43,14 +43,20 @@ final class BucketRegistry {
      */
     final Map<Long, long[]> sealedMeta;
     /**
-     * seq → {snapshotLedgerId, snapshotEntryId} for sealed buckets whose index was persisted as
-     * an entry in the bucket's own ledger: recovery decodes it instead of scanning the bucket.
+     * seq → {snapshotLedgerId, snapshotEntryId} for sealed buckets whose whole index was persisted
+     * as a single entry in the bucket's own ledger (version 1 snapshot).
      */
     final Map<Long, long[]> snapshots;
+    /**
+     * seq → {manifestLedgerId, manifestEntryId, firstKey, totalBytes} for sealed buckets whose
+     * index was persisted as segments plus a manifest: recovery restores them metadata-only and
+     * loads the due segments lazily.
+     */
+    final Map<Long, long[]> segments;
 
     BucketRegistry(long activeSeq, List<Long> sealed, long checkpointLedgerId,
             long compactingNew, long compactingOld, Map<Long, long[]> sealedMeta,
-            Map<Long, long[]> snapshots) {
+            Map<Long, long[]> snapshots, Map<Long, long[]> segments) {
         this.activeSeq = activeSeq;
         this.sealed = sealed;
         this.checkpointLedgerId = checkpointLedgerId;
@@ -58,6 +64,7 @@ final class BucketRegistry {
         this.compactingOld = compactingOld;
         this.sealedMeta = sealedMeta;
         this.snapshots = snapshots;
+        this.segments = segments;
     }
 
     static BucketRegistry parse(String value) {
@@ -68,6 +75,7 @@ final class BucketRegistry {
         long compactingOld = -1;
         Map<Long, long[]> sealedMeta = new HashMap<>();
         Map<Long, long[]> snapshots = new HashMap<>();
+        Map<Long, long[]> segments = new HashMap<>();
         for (String part : value.split(";")) {
             if (part.startsWith("active=")) {
                 active = Long.parseLong(part.substring(7));
@@ -91,10 +99,12 @@ final class BucketRegistry {
                 parseSealedMeta(part.substring(5), sealedMeta);
             } else if (part.startsWith("snap=")) {
                 parseSnapshots(part.substring(5), snapshots);
+            } else if (part.startsWith("seg=")) {
+                parseSegments(part.substring(4), segments);
             }
         }
         return new BucketRegistry(active, sealed, ckpt, compactingNew, compactingOld, sealedMeta,
-                snapshots);
+                snapshots, segments);
     }
 
     /** Parses {@code seq:min:max:bytes,...}; malformed entries are skipped, not fatal. */
@@ -127,6 +137,26 @@ final class BucketRegistry {
                 into.put(Long.parseLong(entry.substring(0, c1)), new long[]{
                         Long.parseLong(entry.substring(c1 + 1, c2)),
                         Long.parseLong(entry.substring(c2 + 1))});
+            }
+        }
+    }
+
+    /** Parses {@code seq:ledgerId:entryId:firstKey:bytes,...}; malformed entries are skipped. */
+    private static void parseSegments(String body, Map<Long, long[]> into) {
+        if (body.isEmpty()) {
+            return;
+        }
+        for (String entry : body.split(",")) {
+            int c1 = entry.indexOf(':');
+            int c2 = entry.indexOf(':', c1 + 1);
+            int c3 = entry.indexOf(':', c2 + 1);
+            int c4 = entry.indexOf(':', c3 + 1);
+            if (c1 > 0 && c2 > c1 && c3 > c2 && c4 > c3) {
+                into.put(Long.parseLong(entry.substring(0, c1)), new long[]{
+                        Long.parseLong(entry.substring(c1 + 1, c2)),
+                        Long.parseLong(entry.substring(c2 + 1, c3)),
+                        Long.parseLong(entry.substring(c3 + 1, c4)),
+                        Long.parseLong(entry.substring(c4 + 1))});
             }
         }
     }
@@ -169,6 +199,19 @@ final class BucketRegistry {
                 sb.append(seqs.get(i)).append(':').append(s[0]).append(':').append(s[1]);
             }
         }
+        if (!segments.isEmpty()) {
+            sb.append(";seg=");
+            List<Long> seqs = new ArrayList<>(segments.keySet());
+            seqs.sort(null);
+            for (int i = 0; i < seqs.size(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                long[] s = segments.get(seqs.get(i));
+                sb.append(seqs.get(i)).append(':').append(s[0]).append(':').append(s[1])
+                        .append(':').append(s[2]).append(':').append(s[3]);
+            }
+        }
         return sb.toString();
     }
 
@@ -191,7 +234,7 @@ final class BucketRegistry {
             next.add(activeSeq);
         }
         return new BucketRegistry(seq, next, checkpointLedgerId, compactingNew, compactingOld,
-                sealedMeta, snapshots);
+                sealedMeta, snapshots, segments);
     }
 
     BucketRegistry withSealed(long seq) {
@@ -202,7 +245,7 @@ final class BucketRegistry {
         // Sealing clears the active pointer: a sealed bucket must never accept the next append,
         // and a snapshot makes it reject them permanently (the bucket is frozen after it).
         return new BucketRegistry(activeSeq == seq ? -1 : activeSeq, next, checkpointLedgerId,
-                compactingNew, compactingOld, sealedMeta, snapshots);
+                compactingNew, compactingOld, sealedMeta, snapshots, segments);
     }
 
     BucketRegistry withoutBucket(long seq) {
@@ -218,25 +261,30 @@ final class BucketRegistry {
             nextSnapshots = new HashMap<>(snapshots);
             nextSnapshots.remove(seq);
         }
+        Map<Long, long[]> nextSegments = segments;
+        if (segments.containsKey(seq)) {
+            nextSegments = new HashMap<>(segments);
+            nextSegments.remove(seq);
+        }
         return new BucketRegistry(activeSeq == seq ? -1 : activeSeq, next, checkpointLedgerId,
-                compactingNew, compactingOld, nextMeta, nextSnapshots);
+                compactingNew, compactingOld, nextMeta, nextSnapshots, nextSegments);
     }
 
     BucketRegistry withCheckpointLedger(long ledgerId) {
         return new BucketRegistry(activeSeq, sealed, ledgerId, compactingNew, compactingOld,
-                sealedMeta, snapshots);
+                sealedMeta, snapshots, segments);
     }
 
     /** Marks a compaction in flight so recovery discards the half-built target bucket. */
     BucketRegistry withCompacting(long newSeq, long oldSeq) {
         return new BucketRegistry(activeSeq, new ArrayList<>(sealed), checkpointLedgerId, newSeq,
-                oldSeq, sealedMeta, snapshots);
+                oldSeq, sealedMeta, snapshots, segments);
     }
 
     /** Clears the compaction marker once the target is committed or discarded. */
     BucketRegistry withoutCompacting() {
         return new BucketRegistry(activeSeq, new ArrayList<>(sealed), checkpointLedgerId, -1, -1,
-                sealedMeta, snapshots);
+                sealedMeta, snapshots, segments);
     }
 
     /** Records (or refreshes) the cold-index estimate for a spilled sealed bucket. */
@@ -244,7 +292,7 @@ final class BucketRegistry {
         Map<Long, long[]> next = new HashMap<>(sealedMeta);
         next.put(seq, new long[]{minDeliverAt, maxDeliverAt, bytes});
         return new BucketRegistry(activeSeq, sealed, checkpointLedgerId, compactingNew, compactingOld,
-                next, snapshots);
+                next, snapshots, segments);
     }
 
     /** Records the durably appended index snapshot of a sealed bucket. */
@@ -252,6 +300,15 @@ final class BucketRegistry {
         Map<Long, long[]> next = new HashMap<>(snapshots);
         next.put(seq, new long[]{ledgerId, entryId});
         return new BucketRegistry(activeSeq, sealed, checkpointLedgerId, compactingNew, compactingOld,
-                sealedMeta, next);
+                sealedMeta, next, segments);
+    }
+
+    /** Records the manifest of a sealed bucket's durably appended index segments. */
+    BucketRegistry withSegments(long seq, long manifestLedgerId, long manifestEntryId,
+            long firstKey, long totalBytes) {
+        Map<Long, long[]> next = new HashMap<>(segments);
+        next.put(seq, new long[]{manifestLedgerId, manifestEntryId, firstKey, totalBytes});
+        return new BucketRegistry(activeSeq, sealed, checkpointLedgerId, compactingNew, compactingOld,
+                sealedMeta, snapshots, next);
     }
 }
