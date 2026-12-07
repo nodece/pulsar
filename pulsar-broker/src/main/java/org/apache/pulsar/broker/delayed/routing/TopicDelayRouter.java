@@ -1667,7 +1667,16 @@ public final class TopicDelayRouter implements AutoCloseable {
                     long deliverAt = framed.readableBytes() >= Long.BYTES
                             ? framed.getLong(framed.readerIndex()) : pop.bucketTs();
                     int length = framed.readableBytes();
-                    return addEntry(target.ledger, framed)
+                    CompletableFuture<Position> added;
+                    try {
+                        added = addEntry(target.ledger, framed);
+                    } catch (Throwable t) {
+                        // A synchronous throw (e.g. a rejected add executor) never reaches the
+                        // whenComplete below; release the copy here or it leaks.
+                        framed.release();
+                        return FutureUtil.<Void>failedFuture(t);
+                    }
+                    return added
                             .thenAccept(position -> {
                                 target.addIndex(deliverAt,
                                         position.getLedgerId(), position.getEntryId());

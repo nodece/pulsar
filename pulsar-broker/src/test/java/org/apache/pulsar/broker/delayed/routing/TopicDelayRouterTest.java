@@ -23,6 +23,7 @@ import static org.mockito.Answers.RETURNS_SELF;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -715,6 +716,51 @@ public class TopicDelayRouterTest {
         local.rewriteDue().get(5, TimeUnit.SECONDS);
 
         // Rolled back: the half-built target is deleted, the marker cleared, the source intact.
+        Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
+                deletedLedgers.contains(bucketName(2))
+                        && !mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY)
+                        .contains("compacting"));
+        assertThat(mlStore).containsKey(bucketName(1));
+        assertThat(local.genTopicMetricMap().get(DelayRoutingStats.METRIC_COMPACTION_EVENTS).value)
+                .isZero();
+        assertThat(local.genTopicMetricMap()
+                .get(DelayRoutingStats.METRIC_IN_MEMORY_INDEX_ENTRIES).value).isEqualTo(1);
+        local.close();
+    }
+
+    @Test
+    public void abortsCompactionWhenTheTargetAppendThrowsSynchronously() throws Exception {
+        compactionMinAliveRatio = 0.5;
+        ScheduledExecutorService silent = mock(ScheduledExecutorService.class);
+        TopicDelayRouter local = newRouter(silent);
+        local.overrideBucketMaxEntriesForTest(10);
+        // The add executor rejects the append synchronously (e.g. it is shutting down): the
+        // migration must fail the chain rather than throw out of it.
+        doAnswer(inv -> {
+            String name = inv.getArgument(0);
+            AsyncCallbacks.OpenLedgerCallback cb = inv.getArgument(2);
+            mlStore.computeIfAbsent(name, k -> new CopyOnWriteArrayList<>());
+            mlProperties.computeIfAbsent(name, k -> new ConcurrentHashMap<>());
+            ManagedLedger ledger = fakeLedger(name);
+            if (name.equals(bucketName(2))) {
+                doThrow(new IllegalStateException("add executor rejected the append"))
+                        .when(ledger).asyncAddEntry(any(ByteBuf.class), any(), any());
+            }
+            cb.openLedgerComplete(ledger, null);
+            return null;
+        }).when(factory).asyncOpen(any(), any(ManagedLedgerConfig.class),
+                any(AsyncCallbacks.OpenLedgerCallback.class), any(), any());
+
+        long now = System.currentTimeMillis();
+        List<CompletableFuture<long[]>> appends = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            appends.add(local.append(now - 1000, payload("due-" + i)));
+        }
+        appends.add(local.append(now + 60_000, payload("far-future")));
+        CompletableFuture.allOf(appends.toArray(new CompletableFuture[0])).get(5, TimeUnit.SECONDS);
+        local.rewriteDue().get(5, TimeUnit.SECONDS);
+
+        // Same rollback as an asynchronous failure: target deleted, marker cleared, source intact.
         Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() ->
                 deletedLedgers.contains(bucketName(2))
                         && !mlProperties.get("business").get(TopicDelayRouter.REGISTRY_PROPERTY)
