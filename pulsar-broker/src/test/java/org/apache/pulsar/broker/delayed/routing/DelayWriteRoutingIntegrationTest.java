@@ -191,4 +191,56 @@ public class DelayWriteRoutingIntegrationTest extends BrokerTestBase {
 
         admin.topicPolicies().removeDelayedDeliveryPolicy(topic);
     }
+
+    @Test(timeOut = 30000)
+    public void topicPolicyTurningRoutingOffStopsNewPublishesFromRouting() throws Exception {
+        String topic = newTopicName();
+        admin.topics().createNonPartitionedTopic(topic);
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscribe();
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topic).get(10, TimeUnit.SECONDS).orElseThrow();
+        ManagedLedger businessLedger = persistentTopic.getManagedLedger();
+
+        // The broker enables write routing: the first delayed message opens the delay storage.
+        producer.newMessage().deliverAt(System.currentTimeMillis() + 8000)
+                .value("first".getBytes(StandardCharsets.UTF_8)).send();
+        assertThat(businessLedger.getProperties()).containsKey(TopicDelayRouter.REGISTRY_PROPERTY);
+        assertThat(businessLedger.getNumberOfEntries()).isZero();
+
+        // Turning routing off for this topic keeps the existing storage draining, but a policy
+        // override must apply to new publishes even though the broker-wide switch is still on.
+        admin.topicPolicies().setDelayedDeliveryPolicy(topic, DelayedDeliveryPolicies.builder()
+                .active(true)
+                .tickTime(100)
+                .maxDeliveryDelayInMillis(Long.MAX_VALUE)
+                .writeRoutingEnabled(false)
+                .build());
+        assertThat(persistentTopic.isDelayedDeliveryWriteRoutingEnabled()).isFalse();
+
+        // The second delayed message falls back to the native path: it is appended to the
+        // business ledger right away instead of the delay storage.
+        producer.newMessage().deliverAt(System.currentTimeMillis() + 1500)
+                .value("second".getBytes(StandardCharsets.UTF_8)).send();
+        assertThat(businessLedger.getNumberOfEntries()).isEqualTo(1);
+
+        // Native delayed delivery still holds it back until due, and the first message is
+        // rewritten into the business ledger when its own due time comes.
+        Message<byte[]> second = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(second).isNotNull();
+        assertThat(new String(second.getValue(), StandardCharsets.UTF_8)).isEqualTo("second");
+        consumer.acknowledge(second);
+
+        Message<byte[]> first = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(first).isNotNull();
+        assertThat(new String(first.getValue(), StandardCharsets.UTF_8)).isEqualTo("first");
+        consumer.acknowledge(first);
+
+        admin.topicPolicies().removeDelayedDeliveryPolicy(topic);
+    }
 }

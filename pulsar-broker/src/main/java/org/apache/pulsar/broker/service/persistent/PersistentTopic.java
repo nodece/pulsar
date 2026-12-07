@@ -735,16 +735,24 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
         maybeInitDelayRouter();
         TopicDelayRouter router = delayRouter;
+        // Resolve the effective switch per publish: a topic that already carries delay storage
+        // keeps draining when routing is turned off, but its new delayed messages must fall back
+        // to the native path regardless of the broker-wide default.
         if (router != null
-                && brokerService.pulsar().getConfiguration().isDelayedDeliveryWriteRoutingEnabled()) {
+                && isDelayedDeliveryEnabled()
+                && isDelayedDeliveryWriteRoutingEnabled()) {
             long deliverAtTime = getDeliverAtTime(headersAndPayload);
             if (deliverAtTime > System.currentTimeMillis()) {
                 router.append(deliverAtTime, headersAndPayload)
                         .whenComplete((position, ex) -> {
                             if (ex != null) {
-                                publishContext.completed(
-                                        new NotAllowedException("Failed to route delayed message: "
-                                                + ex.getMessage()), -1, -1);
+                                // Surface the storage failure as-is so it maps to a retryable
+                                // PersistenceError; NotAllowedError would tell the client not to
+                                // retry a message the broker never persisted.
+                                Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                publishContext.completed(cause instanceof Exception causeEx
+                                        ? causeEx
+                                        : ManagedLedgerException.getManagedLedgerException(cause), -1, -1);
                             } else {
                                 publishContext.completed(null, position[0], position[1]);
                             }
