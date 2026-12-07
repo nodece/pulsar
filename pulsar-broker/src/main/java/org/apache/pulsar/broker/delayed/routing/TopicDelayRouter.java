@@ -116,6 +116,13 @@ public final class TopicDelayRouter implements AutoCloseable {
     static final int DRAIN_MAX_BATCH = 1000;
 
     /**
+     * Entries read per ranged read while rebuilding a bucket index at recovery. It bounds the
+     * transient memory of a scan to a batch of framed entries (a batch never exceeds the bucket's
+     * own byte cap, as it lives in the same bucket) while cutting the storage round trips.
+     */
+    static final int SCAN_READ_BATCH = 64;
+
+    /**
      * Soft cap on the bodies the read-ahead cache retains. A key whose bodies exceed it is read
      * but not cached (the drain reads it as usual), bounding the cache to roughly one drain batch.
      */
@@ -497,13 +504,16 @@ public final class TopicDelayRouter implements AutoCloseable {
      */
     private CompletableFuture<Void> scanBucket(DelayBucket bucket, long drainedThrough) {
         CompletableFuture<Void> done = new CompletableFuture<>();
-        // Sequential per-entry walk: recovery is position-ordered, so the single-entry read
-        // path is equivalent to a ranged read here (batched reads are a follow-up).
         List<Long> ledgerIds = new ArrayList<>(bucket.ledger.getLedgersInfo().keySet());
         scanLedgers(bucket, ledgerIds, 0, 0, drainedThrough, done);
         return done;
     }
 
+    /**
+     * Walks the bucket's ledgers in position order, reading each range in one round trip when the
+     * storage supports ranged reads and one entry otherwise. Every read entry is released exactly
+     * once, including the rest of a batch when indexing one of them throws.
+     */
     private void scanLedgers(DelayBucket bucket, List<Long> ledgerIds, int ledgerIdx, long entryId,
             long drainedThrough, CompletableFuture<Void> done) {
         if (closed.get() || ledgerIdx >= ledgerIds.size()) {
@@ -516,27 +526,52 @@ public final class TopicDelayRouter implements AutoCloseable {
             scanLedgers(bucket, ledgerIds, ledgerIdx + 1, 0, drainedThrough, done);
             return;
         }
-        readEntry(bucket.ledger, PositionFactory.create(ledgerId, entryId))
-                .thenAccept(entry -> {
-                    ByteBuf buf = entry.getDataBuffer();
-                    int length = buf.readableBytes();
+        if (!bucket.ledger.supportsReadEntriesRange()) {
+            readEntry(bucket.ledger, PositionFactory.create(ledgerId, entryId))
+                    .thenAccept(entry -> {
+                        try {
+                            indexScannedEntry(bucket, entry, drainedThrough);
+                        } finally {
+                            entry.release();
+                        }
+                        scanLedgers(bucket, ledgerIds, ledgerIdx, entryId + 1, drainedThrough, done);
+                    })
+                    .whenComplete((__, ex) -> {
+                        if (ex != null && !done.isDone()) {
+                            done.completeExceptionally(ex);
+                        }
+                    });
+            return;
+        }
+        long end = Math.min(entries - 1, entryId + SCAN_READ_BATCH - 1);
+        bucket.ledger.readEntriesRange(ledgerId, entryId, end)
+                .thenAccept(entriesRead -> {
                     try {
-                        long deliverAt = buf.readLong();
-                        if (DelayBucket.roundUp(deliverAt) > drainedThrough) {
-                            bucket.addIndex(deliverAt, entry.getLedgerId(), entry.getEntryId());
-                            bucket.addPendingBytes(length);
-                            pendingDelayedBytes.addAndGet(length);
+                        for (Entry entry : entriesRead) {
+                            indexScannedEntry(bucket, entry, drainedThrough);
                         }
                     } finally {
-                        entry.release();
+                        entriesRead.forEach(Entry::release);
                     }
-                    scanLedgers(bucket, ledgerIds, ledgerIdx, entryId + 1, drainedThrough, done);
+                    scanLedgers(bucket, ledgerIds, ledgerIdx, end + 1, drainedThrough, done);
                 })
                 .whenComplete((__, ex) -> {
                     if (ex != null && !done.isDone()) {
                         done.completeExceptionally(ex);
                     }
                 });
+    }
+
+    /** Indexes one scanned entry unless its bucket key is covered by the drain watermark. */
+    private void indexScannedEntry(DelayBucket bucket, Entry entry, long drainedThrough) {
+        ByteBuf buf = entry.getDataBuffer();
+        int length = buf.readableBytes();
+        long deliverAt = buf.readLong();
+        if (DelayBucket.roundUp(deliverAt) > drainedThrough) {
+            bucket.addIndex(deliverAt, entry.getLedgerId(), entry.getEntryId());
+            bucket.addPendingBytes(length);
+            pendingDelayedBytes.addAndGet(length);
+        }
     }
 
     /**

@@ -25,7 +25,9 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.buffer.ByteBuf;
@@ -94,6 +96,8 @@ public class TopicDelayRouterTest {
     /** name → the managed-ledger double the factory handed out (to reconfigure per test). */
     private final Map<String, ManagedLedger> ledgerMocks = new ConcurrentHashMap<>();
     private final List<String> deletedLedgers = new CopyOnWriteArrayList<>();
+    /** Ledger names whose double reports no ranged-read support (exercises the per-entry path). */
+    private final List<String> noRangeReads = new CopyOnWriteArrayList<>();
     private final AtomicLong ledgerIds = new AtomicLong();
 
     /** checkpoint ledger id → records, standing in for the BookKeeper checkpoint ledger. */
@@ -118,6 +122,7 @@ public class TopicDelayRouterTest {
         mlProperties.clear();
         ledgerMocks.clear();
         deletedLedgers.clear();
+        noRangeReads.clear();
         ledgerIds.set(0);
         checkpointStore.clear();
         checkpointIds.set(100);
@@ -487,6 +492,55 @@ public class TopicDelayRouterTest {
                 .until(() -> deletedLedgers.contains(bucketName(1)));
         verify(businessLedger, org.mockito.Mockito.never())
                 .asyncAddEntry(any(ByteBuf.class), any(), any());
+    }
+
+    @Test
+    public void recoveryReadsBucketEntriesInScanBatches() throws Exception {
+        long due = System.currentTimeMillis() + 60_000;
+        // More entries than one scan batch: the walk must chain several ranged reads.
+        int count = TopicDelayRouter.SCAN_READ_BATCH + 3;
+        List<byte[]> entries = new ArrayList<>();
+        long expectedBytes = 0;
+        for (int i = 0; i < count; i++) {
+            byte[] framed = framedDelayed(due + i, "m" + i);
+            entries.add(framed);
+            expectedBytes += framed.length;
+        }
+        mlStore.put(bucketName(1), new CopyOnWriteArrayList<>(entries));
+        mlProperties.get("business").put(TopicDelayRouter.REGISTRY_PROPERTY,
+                "active=1;sealed=;ckpt=-1");
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+        ManagedLedger bucketLedger = ledgerMocks.get(bucketName(1));
+        // ceil(count / batch) ranged reads, and never one read per entry.
+        verify(bucketLedger, times(2)).readEntriesRange(anyLong(), anyLong(), anyLong());
+        verify(bucketLedger, never()).asyncReadEntry(any(), any(), any());
+        assertThat(recovered.getPendingDelayedBytes()).isEqualTo(expectedBytes);
+        recovered.close();
+    }
+
+    @Test
+    public void recoveryFallsBackToPerEntryReadsWithoutRangeSupport() throws Exception {
+        long due = System.currentTimeMillis() + 60_000;
+        byte[] entry = framedDelayed(due, "legacy");
+        mlStore.put(bucketName(1), new CopyOnWriteArrayList<>(List.of(entry)));
+        mlProperties.get("business").put(TopicDelayRouter.REGISTRY_PROPERTY,
+                "active=1;sealed=;ckpt=-1");
+        // A managed-ledger double (or a shadow ledger) without ranged reads must still recover.
+        noRangeReads.add(bucketName(1));
+
+        TopicDelayRouter recovered = newRouter();
+        recovered.start();
+
+        assertThat(recovered.recoveredBuckets()).isEqualTo(1);
+        ManagedLedger bucketLedger = ledgerMocks.get(bucketName(1));
+        verify(bucketLedger).asyncReadEntry(any(), any(), any());
+        verify(bucketLedger, never()).readEntriesRange(anyLong(), anyLong(), anyLong());
+        assertThat(recovered.getPendingDelayedBytes()).isEqualTo(entry.length);
+        recovered.close();
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -963,7 +1017,7 @@ public class TopicDelayRouterTest {
             return ledgers;
         }).when(ledger).getLedgersInfo();
         when(ledger.getProperties()).thenReturn(properties);
-        when(ledger.supportsReadEntriesRange()).thenReturn(true);
+        when(ledger.supportsReadEntriesRange()).thenReturn(!noRangeReads.contains(name));
         when(ledger.readEntriesRange(anyLong(), anyLong(), anyLong())).thenAnswer(inv -> {
             long readLedgerId = inv.getArgument(0);
             long from = inv.getArgument(1);
