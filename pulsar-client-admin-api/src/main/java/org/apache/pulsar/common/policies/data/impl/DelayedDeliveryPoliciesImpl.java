@@ -33,6 +33,7 @@ public final class DelayedDeliveryPoliciesImpl implements DelayedDeliveryPolicie
     private long tickTime;
     private boolean active;
     private long maxDeliveryDelayInMillis;
+    private Boolean writeRoutingEnabled;
 
     public static DelayedDeliveryPoliciesImplBuilder builder() {
         return new DelayedDeliveryPoliciesImplBuilder();
@@ -42,6 +43,7 @@ public final class DelayedDeliveryPoliciesImpl implements DelayedDeliveryPolicie
         private long tickTime;
         private boolean active;
         private long maxDeliveryDelayInMillis;
+        private Boolean writeRoutingEnabled;
 
         public DelayedDeliveryPoliciesImplBuilder tickTime(long tickTime) {
             this.tickTime = tickTime;
@@ -58,8 +60,14 @@ public final class DelayedDeliveryPoliciesImpl implements DelayedDeliveryPolicie
             return this;
         }
 
+        public DelayedDeliveryPoliciesImplBuilder writeRoutingEnabled(Boolean writeRoutingEnabled) {
+            this.writeRoutingEnabled = writeRoutingEnabled;
+            return this;
+        }
+
         public DelayedDeliveryPoliciesImpl build() {
-            return new DelayedDeliveryPoliciesImpl(tickTime, active, maxDeliveryDelayInMillis);
+            return new DelayedDeliveryPoliciesImpl(tickTime, active, maxDeliveryDelayInMillis,
+                    writeRoutingEnabled);
         }
     }
 }

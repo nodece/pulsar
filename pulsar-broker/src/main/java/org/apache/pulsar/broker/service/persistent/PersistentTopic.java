@@ -33,6 +33,7 @@ import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Multimap;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
+import io.netty.util.Timer;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -106,6 +107,7 @@ import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.delayed.routing.TopicDelayRouter;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateDataConflictResolver;
 import org.apache.pulsar.broker.namespace.NamespaceService;
@@ -273,6 +275,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     public static final int MESSAGE_RATE_BACKOFF_MS = 1000;
 
     protected final MessageDeduplication messageDeduplication;
+
+    /** Routes delayed messages into the delay storage when write routing is enabled. */
+    private volatile TopicDelayRouter delayRouter;
+    /** Set when the router cannot be initialized (e.g. a corrupt registry): stop retrying. */
+    private boolean delayRouterInitFailed; // Guarded by this
+    /** True when the topic carries a delay-routing registry (recovered for drain-only). */
+    private volatile boolean hasDelayStorage;
 
     private static final Long COMPACTION_NEVER_RUN = -0xfebecffeL;
     volatile CompletableFuture<Long> currentCompaction = CompletableFuture.completedFuture(
@@ -467,6 +476,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         this.backloggedCursorThresholdEntries =
                 brokerService.pulsar().getConfiguration().getManagedLedgerCursorBackloggedThreshold();
         this.messageDeduplication = new MessageDeduplication(brokerService.pulsar(), this, ledger);
+        this.hasDelayStorage = ledger.getProperties().containsKey(TopicDelayRouter.REGISTRY_PROPERTY);
+        if (hasDelayStorage) {
+            // The topic carries delay-routing buckets from a previous owner: recover them
+            // eagerly (even when write routing is now disabled) so their due entries are still
+            // rewritten — drain-only mode — and nothing is stranded when routing is turned off.
+            brokerService.pulsar().getExecutor().execute(this::maybeInitDelayRouter);
+        }
         if (ledger.getProperties().containsKey(TOPIC_EPOCH_PROPERTY_NAME)) {
             topicEpoch = Optional.of(Long.parseLong(ledger.getProperties().get(TOPIC_EPOCH_PROPERTY_NAME)));
         }
@@ -715,6 +731,35 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                     getDelayedDeliveryMaxDelayInMillis())), -1, -1);
             decrementPendingWriteOpsAndCheck();
             return;
+        }
+
+        maybeInitDelayRouter();
+        TopicDelayRouter router = delayRouter;
+        // Resolve the effective switch per publish: a topic that already carries delay storage
+        // keeps draining when routing is turned off, but its new delayed messages must fall back
+        // to the native path regardless of the broker-wide default.
+        if (router != null
+                && isDelayedDeliveryEnabled()
+                && isDelayedDeliveryWriteRoutingEnabled()) {
+            long deliverAtTime = getDeliverAtTime(headersAndPayload);
+            if (deliverAtTime > System.currentTimeMillis()) {
+                router.append(deliverAtTime, headersAndPayload)
+                        .whenComplete((position, ex) -> {
+                            if (ex != null) {
+                                // Surface the storage failure as-is so it maps to a retryable
+                                // PersistenceError; NotAllowedError would tell the client not to
+                                // retry a message the broker never persisted.
+                                Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                publishContext.completed(cause instanceof Exception causeEx
+                                        ? causeEx
+                                        : ManagedLedgerException.getManagedLedgerException(cause), -1, -1);
+                            } else {
+                                publishContext.completed(null, position[0], position[1]);
+                            }
+                            decrementPendingWriteOpsAndCheck();
+                        });
+                return;
+            }
         }
 
         MessageDeduplication.MessageDupStatus status =
@@ -1796,6 +1841,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 log.warn("Topic is already being closed or deleted");
                 return FutureUtil.failedFuture(new TopicFencedException("Topic is already fenced"));
             }
+
+            // The delay storage is deleted only after the topic ledger is gone (see
+            // deleteLedgerComplete): deleting it before the validations/failure paths below would
+            // lose the delayed messages if the deletion is later aborted.
             // We can proceed with the deletion if either:
             //  1. No one is connected and no subscriptions
             //  2. The topic have subscriptions but no backlogs for all subscriptions
@@ -1917,6 +1966,14 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                 @Override
                                                 public void deleteLedgerComplete(Object ctx) {
                                                     managedLedgerDeleted = true;
+                                                    // The topic ledger is gone: its registry died
+                                                    // with it, so the delay storage is now
+                                                    // unreferenced and can be collected.
+                                                    TopicDelayRouter router = delayRouter;
+                                                    if (router != null) {
+                                                        delayRouter = null;
+                                                        router.delete();
+                                                    }
                                                     FutureUtil.completeAfter(deleteFuture,
                                                             cleanupAfterLedgerDeletion());
                                                 }
@@ -2088,6 +2145,16 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         if (inProgressTransferCloseTask != null) {
             futures.add(inProgressTransferCloseTask);
+        }
+
+        // Unload semantics: the delay-routing buckets, their registry and the checkpoints stay in
+        // place for the next owner to recover; only the router itself is torn down. Wait (bounded)
+        // for an in-flight drain round so its rewrites and checkpoint land before the unload.
+        TopicDelayRouter router = delayRouter;
+        if (router != null) {
+            delayRouter = null;
+            futures.add(router.closeAsync(brokerService.pulsar().getConfiguration()
+                    .getDelayedDeliveryWriteRoutingUnloadTimeoutMillis()));
         }
 
         futures.add(transactionBuffer.closeAsync());
@@ -3478,7 +3545,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 ignored -> new ReplicatorStatsImpl()));
 
         stats.storageSize = ledger.getTotalSize();
-        stats.backlogSize = ledger.getEstimatedBacklogSize();
+        stats.backlogSize = getBacklogSize();
         stats.deduplicationStatus = messageDeduplication.getStatus().toString();
         stats.topicEpoch = topicEpoch.orElse(null);
         stats.ownerBroker = brokerService.pulsar().getBrokerId();
@@ -3559,6 +3626,16 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 if (isSystemCursor(name) || name.startsWith(SystemTopicNames.SYSTEM_READER_PREFIX)) {
                     stats.bytesOutInternalCounter += subStats.bytesOutCounter;
                 }
+            }
+            TopicDelayRouter router = delayRouter;
+            if (router != null) {
+                router.genTopicMetricMap().forEach((key, metric) -> {
+                    TopicMetricBean bean =
+                            stats.bucketDelayedIndexStats.computeIfAbsent(key, __ -> new TopicMetricBean());
+                    bean.name = metric.name;
+                    bean.labelsAndValues = metric.labelsAndValues;
+                    bean.value = metric.value;
+                });
             }
             if (getStatsOptions.isGetEarliestTimeInBacklog() && stats.backlogSize != 0) {
                 CompletableFuture<TopicStatsImpl> finalRes = ledger.getEarliestMessagePublishTimeInBacklog()
@@ -3843,10 +3920,21 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     public long getBacklogSize() {
-        return ledger.getEstimatedBacklogSize();
+        // Pending delayed messages are not in the business ledger yet, but they belong to the
+        // topic's backlog: count them so quota enforcement sees them before they are due.
+        TopicDelayRouter router = delayRouter;
+        long pendingDelayed = router == null ? 0 : router.getPendingDelayedBytes();
+        return ledger.getEstimatedBacklogSize() + pendingDelayed;
     }
 
     public boolean isActive(InactiveTopicDeleteMode deleteMode) {
+        // Pending delayed messages are stored outside the business ledger and are invisible to the
+        // subscription backlog: a topic still holding them must not be collected, or they would be
+        // lost. (Topics without a router have no delay storage to protect.)
+        TopicDelayRouter router = delayRouter;
+        if (router != null && router.hasPendingDelayedEntries()) {
+            return true;
+        }
         switch (deleteMode) {
             case delete_when_no_subscriptions:
                 if (!subscriptions.isEmpty()) {
@@ -5641,7 +5729,17 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public CompletableFuture<Void> truncate() {
-        return ledger.asyncTruncate();
+        // Make sure a topic that carries delay storage has its router (drain-only counts), or the
+        // clear below would be skipped and due entries rewritten after the truncation.
+        maybeInitDelayRouter();
+        TopicDelayRouter router = delayRouter;
+        if (router == null) {
+            return ledger.asyncTruncate();
+        }
+        // Delayed messages are stored outside the business ledger: truncate must clear the delay
+        // storage first, or due entries would be rewritten back into the ledger after it is
+        // truncated.
+        return router.clear().thenCompose(__ -> ledger.asyncTruncate());
     }
 
     public long getDelayedDeliveryTickTimeMillis() {
@@ -5654,6 +5752,17 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     public long getDelayedDeliveryMaxDelayInMillis() {
         return topicPolicies.getDelayedDeliveryMaxDelayInMillis().get();
+    }
+
+    /**
+     * Whether delayed messages for this topic are routed into the delay storage at write time.
+     * Resolves the policy hierarchy (topic → namespace → broker); a topic policy that does not
+     * set the switch inherits the broker configuration.
+     */
+    public boolean isDelayedDeliveryWriteRoutingEnabled() {
+        Boolean effective = topicPolicies.getDelayedDeliveryWriteRoutingEnabled().get();
+        return effective != null ? effective
+                : brokerService.pulsar().getConfiguration().isDelayedDeliveryWriteRoutingEnabled();
     }
 
     public int getMaxUnackedMessagesOnSubscription() {
@@ -5803,6 +5912,79 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     public Optional<TopicName> getShadowSourceTopic() {
         return Optional.ofNullable(shadowSourceTopic);
+    }
+
+    /** Initializes the delay router lazily on the first publish when write routing is enabled. */
+    private void maybeInitDelayRouter() {
+        boolean enabled = isDelayedDeliveryEnabled() && isDelayedDeliveryWriteRoutingEnabled();
+        if (delayRouter == null && !delayRouterInitFailed && (hasDelayStorage || enabled)) {
+            synchronized (this) {
+                if (delayRouter == null && !delayRouterInitFailed) {
+                    try {
+                        DelayedDeliveryTrackerFactory trackerFactory =
+                                brokerService.getDelayedDeliveryTrackerFactory();
+                        Timer hostTimer = trackerFactory == null ? null : trackerFactory.getTimer();
+                        if (hostTimer == null) {
+                            // The router shares the broker's delayed-delivery wheel; without it
+                            // there is nothing to arm, so keep the native delayed path instead.
+                            delayRouterInitFailed = true;
+                            log.warn()
+                                    .attr("topic", topic)
+                                    .log("Delayed delivery factory does not expose a timer;"
+                                            + " delayed messages use the regular in-ledger tracking");
+                            return;
+                        }
+                        TopicDelayRouter router = new TopicDelayRouter(this, brokerService.pulsar(), hostTimer);
+                        router.start();
+                        this.hasDelayStorage = true;
+                        this.delayRouter = router;
+                        log.info()
+                                .attr("topic", topic)
+                                .log("Delay write routing enabled: delayed messages go to the delay storage");
+                    } catch (Exception e) {
+                        // A corrupt registry (or any construction error) is deterministic: stop
+                        // retrying on every publish and fall back to the native delayed path.
+                        delayRouterInitFailed = true;
+                        log.error()
+                                .attr("topic", topic)
+                                .exceptionMessage(e)
+                                .log("Failed to initialize the delay router; delayed messages"
+                                        + " use the regular in-ledger tracking");
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns the deliverAtTime from the message metadata, or 0 when absent. Chunked delayed
+     * messages return 0 as well: each chunk carries its own deliverAtTime and routing them
+     * separately could reorder the chunks across bucket seals, so they stay on the native path.
+     */
+    private long getDeliverAtTime(ByteBuf headersAndPayload) {
+        headersAndPayload.markReaderIndex();
+        try {
+            MessageMetadata msgMetadata = Commands.parseMessageMetadata(headersAndPayload);
+            if (msgMetadata.hasChunkId()) {
+                return 0;
+            }
+            return msgMetadata.hasDeliverAtTime() ? msgMetadata.getDeliverAtTime() : 0;
+        } finally {
+            headersAndPayload.resetReaderIndex();
+        }
+    }
+
+    /**
+     * Advances the dispatchers' read boundary after the delay router rewrites an entry directly
+     * into the business ledger. The rewrite bypasses {@link #addComplete}, so without this the
+     * rewritten entries would sit beyond {@code getMaxReadPosition()} and stay invisible on
+     * transaction-enabled brokers.
+     */
+    public void syncMaxReadPositionForDelayRewrite() {
+        TransactionBuffer buffer = transactionBuffer;
+        if (buffer != null) {
+            buffer.syncMaxReadPositionForNormalPublish(ledger.getLastConfirmedEntry(), false);
+        }
     }
 
     protected boolean isExceedMaximumDeliveryDelay(ByteBuf headersAndPayload) {

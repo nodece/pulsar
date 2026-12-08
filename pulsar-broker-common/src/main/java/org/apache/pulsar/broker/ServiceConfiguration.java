@@ -441,6 +441,71 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(category = CATEGORY_SERVER, doc = "Whether to enable the delayed delivery for messages.")
     private boolean delayedDeliveryEnabled = true;
+    // Enable routing delayed messages into a dedicated per-bucket managed-ledger storage at write
+    // time (experimental). Due entries are rewritten to the topic's tail, so consumers read
+    // sequentially with no holes.
+    @FieldContext(
+            category = "delayedDelivery",
+            doc = "Route delayed messages into the delay storage at write time (experimental)"
+    )
+    private boolean delayedDeliveryWriteRoutingEnabled = false;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum number of entries in a delay-routing bucket before it is sealed (experimental).")
+    private int delayedDeliveryWriteRoutingBucketMaxEntries = 500_000;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum total size in bytes of a delay-routing bucket before it is sealed (experimental).")
+    private long delayedDeliveryWriteRoutingBucketMaxBytes = 128L * 1024 * 1024;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum age in milliseconds of a delay-routing bucket before it is sealed (experimental).")
+    private long delayedDeliveryWriteRoutingBucketMaxAgeMillis = 300_000;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum gap between entry ids coalesced into a single range read while draining"
+                    + " due delayed messages (experimental).")
+    private int delayedDeliveryWriteRoutingReadCoalesceMaxGap = 8;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "How long before the earliest due delay-routing key to warm the read-ahead cache,"
+                    + " in milliseconds. The prefetched entries are read but not popped; the drain"
+                    + " still owns the authoritative pop. Set to 0 to disable prefetching"
+                    + " (experimental).")
+    private long delayedDeliveryWriteRoutingPrefetchLeadMillis = 300;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "How often the delay-routing delay-domain producer sequence state is flushed to"
+                    + " the checkpoint ledger, in milliseconds (experimental).")
+    private long delayedDeliveryWriteRoutingCheckpointIntervalMillis = 1000;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum time in milliseconds to wait for an in-flight delay-routing drain round"
+                    + " on topic unload, so its rewrites and checkpoint land before the next owner"
+                    + " takes over. A timed-out round is abandoned and the new owner re-delivers its"
+                    + " entries (bounded by one checkpoint interval) (experimental).")
+    private long delayedDeliveryWriteRoutingUnloadTimeoutMillis = 5000;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "Minimum ratio of still-pending entries to a sealed delay-routing bucket's total"
+                    + " entries below which the surviving long tail is compacted into a fresh bucket"
+                    + " so a few far-future messages stop pinning the whole bucket. Set to 0 to"
+                    + " disable compaction (experimental).")
+    private double delayedDeliveryWriteRoutingCompactionMinAliveRatio = 0.10;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "Soft cap on the number of entries kept in the in-memory delay-routing index."
+                    + " Sealed buckets that are not due are evicted to their bucket ledger (the"
+                    + " durable index source) and scanned back on demand when they approach due."
+                    + " Set to 0 to keep every index resident (experimental).")
+    private int delayedDeliveryWriteRoutingMaxInMemoryIndexEntries = 500_000;
+
+    @FieldContext(category = "delayedDelivery",
+            doc = "Maximum number of index keys packed into one segment entry when a sealed"
+                    + " delay-routing bucket persists its index. A sealed bucket's index is split"
+                    + " into segments so recovery and lazy loading touch only the part that is due."
+                    + " Set to 0 to persist the whole index as a single snapshot entry (experimental).")
+    private int delayedDeliveryWriteRoutingIndexSegmentEntries = 5000;
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
             Class name of the factory that implements the delayed deliver tracker.

@@ -173,6 +173,11 @@ public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrack
     }
 
     @Override
+    public Timer getTimer() {
+        return timer;
+    }
+
+    @Override
     public void close() throws Exception {
         if (bucketSnapshotStorage != null) {
             bucketSnapshotStorage.close();

@@ -323,6 +323,8 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 .updateTopicValue(normalizeValue(data.getSubscriptionExpirationTimeInMinutes()), isGlobalPolicies);
         topicPolicies.getPublishRate().updateTopicValue(PublishRate.normalize(data.getPublishRate()), isGlobalPolicies);
         topicPolicies.getDelayedDeliveryEnabled().updateTopicValue(data.getDelayedDeliveryEnabled(), isGlobalPolicies);
+        topicPolicies.getDelayedDeliveryWriteRoutingEnabled()
+                .updateTopicValue(data.getDelayedDeliveryWriteRoutingEnabled(), isGlobalPolicies);
         topicPolicies.getReplicatorDispatchRate().updateTopicValue(
             DispatchRateImpl.normalize(data.getReplicatorDispatchRate()), isGlobalPolicies);
         topicPolicies.getDelayedDeliveryTickTimeMillis().updateTopicValue(data.getDelayedDeliveryTickTimeMillis(),
@@ -412,6 +414,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         topicPolicies.getDelayedDeliveryMaxDelayInMillis().updateNamespaceValue(
                 Optional.ofNullable(namespacePolicies.delayed_delivery_policies)
                         .map(DelayedDeliveryPolicies::getMaxDeliveryDelayInMillis).orElse(null));
+        topicPolicies.getDelayedDeliveryWriteRoutingEnabled().updateNamespaceValue(
+                Optional.ofNullable(namespacePolicies.delayed_delivery_policies)
+                        .map(DelayedDeliveryPolicies::getWriteRoutingEnabled).orElse(null));
         topicPolicies.getSubscriptionTypesEnabled().updateNamespaceValue(
                 subTypeStringsToEnumSet(namespacePolicies.subscription_types_enabled));
         updateNamespaceReplicatorDispatchRate(namespacePolicies,
@@ -516,6 +521,8 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         topicPolicies.getDelayedDeliveryTickTimeMillis().updateBrokerValue(config.getDelayedDeliveryTickTimeMillis());
         topicPolicies.getDelayedDeliveryMaxDelayInMillis()
                 .updateBrokerValue(config.getDelayedDeliveryMaxDelayInMillis());
+        topicPolicies.getDelayedDeliveryWriteRoutingEnabled()
+                .updateBrokerValue(config.isDelayedDeliveryWriteRoutingEnabled());
         topicPolicies.getCompactionThreshold().updateBrokerValue(config.getBrokerServiceCompactionThresholdInBytes());
         topicPolicies.getReplicationClusters().updateBrokerValue(Collections.emptyList());
         SchemaCompatibilityStrategy schemaCompatibilityStrategy = config.getSchemaCompatibilityStrategy();

@@ -66,6 +66,7 @@ public class TopicPolicies implements Cloneable {
     private Long delayedDeliveryTickTimeMillis;
     private Boolean delayedDeliveryEnabled;
     private Long delayedDeliveryMaxDelayInMillis;
+    private Boolean delayedDeliveryWriteRoutingEnabled;
     private Boolean dispatcherPauseOnAckStatePersistentEnabled;
     private OffloadPoliciesImpl offloadPolicies;
     private InactiveTopicPolicies inactiveTopicPolicies;
@@ -198,6 +199,10 @@ public class TopicPolicies implements Cloneable {
 
     public boolean isDelayedDeliveryMaxDelayInMillisSet(){
         return delayedDeliveryMaxDelayInMillis != null;
+    }
+
+    public boolean isDelayedDeliveryWriteRoutingEnabledSet(){
+        return delayedDeliveryWriteRoutingEnabled != null;
     }
 
     public boolean isMaxUnackedMessagesOnSubscriptionSet() {

@@ -27,11 +27,17 @@ public interface DelayedDeliveryPolicies {
     long getTickTime();
     boolean isActive();
     long getMaxDeliveryDelayInMillis();
+    /**
+     * Overrides the broker-level delayed-delivery write routing switch for this topic or
+     * namespace. {@code null} inherits the next level (topic → namespace → broker).
+     */
+    Boolean getWriteRoutingEnabled();
 
     interface Builder {
         Builder tickTime(long tickTime);
         Builder active(boolean active);
         Builder maxDeliveryDelayInMillis(long maxDeliveryDelayInMillis);
+        Builder writeRoutingEnabled(Boolean writeRoutingEnabled);
         DelayedDeliveryPolicies build();
     }
 

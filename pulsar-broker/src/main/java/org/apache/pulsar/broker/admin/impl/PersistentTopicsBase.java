@@ -723,6 +723,8 @@ public class PersistentTopicsBase extends AdminResource {
                             deliveryPolicies == null ? null : deliveryPolicies.getTickTime());
                     policies.setDelayedDeliveryMaxDelayInMillis(
                             deliveryPolicies == null ? null : deliveryPolicies.getMaxDeliveryDelayInMillis());
+                    policies.setDelayedDeliveryWriteRoutingEnabled(
+                            deliveryPolicies == null ? null : deliveryPolicies.getWriteRoutingEnabled());
                 });
     }
 
@@ -1216,6 +1218,9 @@ public class PersistentTopicsBase extends AdminResource {
                             .active(policies.getDelayedDeliveryEnabled());
                     if (policies.isDelayedDeliveryMaxDelayInMillisSet()) {
                         builder.maxDeliveryDelayInMillis(policies.getDelayedDeliveryMaxDelayInMillis());
+                    }
+                    if (policies.isDelayedDeliveryWriteRoutingEnabledSet()) {
+                        builder.writeRoutingEnabled(policies.getDelayedDeliveryWriteRoutingEnabled());
                     }
                     delayedDeliveryPolicies = builder.build();
                 }
