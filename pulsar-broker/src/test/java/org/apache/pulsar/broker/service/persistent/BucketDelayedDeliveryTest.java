@@ -306,7 +306,7 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
         }).count();
         assertEquals(2, count);
         Optional<Metric> loadedIndexTopicMetrics =
-                bucketsMetrics.stream().filter(metric -> !metric.tags.containsKey("subscription")).findFirst();
+                loadedIndexMetrics.stream().filter(metric -> !metric.tags.containsKey("subscription")).findFirst();
         assertTrue(loadedIndexTopicMetrics.isPresent());
         assertEquals(loadedIndexSum.intValue(), loadedIndexTopicMetrics.get().value);
 
@@ -357,12 +357,13 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
                     opLatencyMetricsSum.add(metric.value);
                 }).count();
         assertTrue(count >= 2);
-        Optional<Metric> opLatencyTopicMetrics =
-                opCountMetrics.stream()
-                        .filter(metric -> metric.tags.get("type").equals("create")
+        Optional<Metric> opLatencyCountTopicMetric =
+                metricsMap.get("pulsar_delayed_message_index_bucket_op_latency_ms_count").stream()
+                        .filter(metric -> metric.tags.get("topic").equals(topic)
+                                && metric.tags.get("type").equals("create")
                                 && !metric.tags.containsKey("subscription")).findFirst();
-        assertTrue(opLatencyTopicMetrics.isPresent());
-        assertEquals(opLatencyMetricsSum.intValue(), opLatencyTopicMetrics.get().value);
+        assertTrue(opLatencyCountTopicMetric.isPresent());
+        assertEquals(opLatencyMetricsSum.intValue(), opLatencyCountTopicMetric.get().value);
 
         ByteArrayOutputStream namespaceOutput = new ByteArrayOutputStream();
         PrometheusMetricsTestUtil.generate(pulsar, false, true, true, namespaceOutput);
