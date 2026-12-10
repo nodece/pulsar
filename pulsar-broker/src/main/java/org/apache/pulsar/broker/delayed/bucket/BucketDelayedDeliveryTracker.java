@@ -1015,7 +1015,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         return index.contains(ledgerId, entryId);
     }
 
-    public Map<String, TopicMetricBean> genTopicMetricMap() {
+    public synchronized Map<String, TopicMetricBean> genTopicMetricMap() {
         stats.recordNumOfBuckets((int) (bucketsCount.get() + 1));
         stats.recordDelayedMessageIndexLoaded(this.sharedBucketPriorityQueue.size() + this.lastMutableBucket.size());
         stats.recordBucketSnapshotSizeBytes(totalSnapshotLengthBytes.get());
