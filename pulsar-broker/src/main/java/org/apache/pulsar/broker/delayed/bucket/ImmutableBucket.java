@@ -286,6 +286,14 @@ class ImmutableBucket {
                         bm.or(sbm);
                         return bm;
                     });
+                } catch (Exception e) {
+                    log.error()
+                            .attr("dispatcher", ctx.dispatcherName())
+                            .attr("bucketKey", bucketKey())
+                            .attr("ledgerId", ledgerId)
+                            .exception(e)
+                            .log("Failed to deserialize delayed index bitmap");
+
                 } finally {
                     buf.release();
                 }
