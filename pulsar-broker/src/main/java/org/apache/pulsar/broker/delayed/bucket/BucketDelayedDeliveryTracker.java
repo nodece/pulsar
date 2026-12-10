@@ -671,7 +671,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                                             sharedBucketPriorityQueue, combinedDelayedIndexQueue,
                                             buckets.get(0).getStartLedgerId(),
                                             buckets.get(buckets.size() - 1).getEndLedgerId(),
-                                            collectAlreadyQueuedPositions(buckets, sourceSegments));
+                                            collectAlreadyQueuedPositions(sourceSegments));
 
                             // Merge bit map to new bucket
                             Long2ObjectMap<LongBitmap> delayedIndexBitMap =
@@ -715,25 +715,25 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     }
 
     /**
-     * Positions that a merge source already moved to the shared queue and that are still pending.
-     * Those queue entries survive the merge, so the merged bucket's first segment must not add them
-     * again. A pending position from an already-loaded segment is necessarily still queued: the
-     * dispatcher removes a queue entry only when it pops the position, and that pop also clears the
-     * index bit.
+     * Positions that a merge source's first segment already moved to the shared queue and that are
+     * still pending. Those queue entries survive the merge, so the merged bucket's first segment
+     * must not add them again. A pending position from the first segment is necessarily still
+     * queued: the dispatcher removes a queue entry only when it pops the position, and that pop also
+     * clears the index bit. Later source segments hold later timestamps and cannot contribute to the
+     * merged bucket's first segment; if one ever did, not skipping it would at worst duplicate a
+     * queue entry, which delivery de-duplicates via the index bit.
      */
-    private Long2ObjectMap<LongBitmap> collectAlreadyQueuedPositions(List<ImmutableBucket> buckets,
-                                                                     List<List<SnapshotSegment>> sourceSegments) {
+    private Long2ObjectMap<LongBitmap> collectAlreadyQueuedPositions(List<List<SnapshotSegment>> sourceSegments) {
         Long2ObjectMap<LongBitmap> positions = new Long2ObjectOpenHashMap<>();
-        for (int bucketIndex = 0; bucketIndex < buckets.size(); bucketIndex++) {
-            int loadedSegments = Math.min(buckets.get(bucketIndex).getCurrentSegmentEntryId(),
-                    sourceSegments.get(bucketIndex).size());
-            for (int segmentIndex = 0; segmentIndex < loadedSegments; segmentIndex++) {
-                for (DelayedIndex delayedIndex : sourceSegments.get(bucketIndex).get(segmentIndex).getIndexesList()) {
-                    long ledgerId = delayedIndex.getLedgerId();
-                    long entryId = delayedIndex.getEntryId();
-                    if (index.contains(ledgerId, entryId)) {
-                        positions.computeIfAbsent(ledgerId, __ -> LongBitmaps.create()).add(entryId);
-                    }
+        for (List<SnapshotSegment> segments : sourceSegments) {
+            if (segments.isEmpty()) {
+                continue;
+            }
+            for (DelayedIndex delayedIndex : segments.get(0).getIndexesList()) {
+                long ledgerId = delayedIndex.getLedgerId();
+                long entryId = delayedIndex.getEntryId();
+                if (index.contains(ledgerId, entryId)) {
+                    positions.computeIfAbsent(ledgerId, __ -> LongBitmaps.create()).add(entryId);
                 }
             }
         }
