@@ -44,6 +44,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -75,6 +76,7 @@ import org.apache.pulsar.broker.delayed.proto.SnapshotMetadata;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegment;
 import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherMultipleConsumers;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.collections.TripleLongPriorityQueue;
 import org.awaitility.Awaitility;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
@@ -946,6 +948,68 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             });
             return future;
         }
+    }
+
+    @Test
+    public void testMergeDoesNotDuplicateQueuedIndexes() throws Exception {
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 2, new MockBucketSnapshotStorage(), 2);
+        for (int i = 1; i <= 30; i++) {
+            assertTrue(ts.tracker.addMessage(i, i, 10000 + i));
+            // Let each seal's trim+merge chain settle before the next add can trigger another one.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                synchronized (ts.tracker) {
+                    List<ImmutableBucket> buckets = List.copyOf(
+                            ts.tracker.getImmutableBuckets().asMapOfRanges().values());
+                    assertTrue(buckets.size() <= 2);
+                    assertTrue(buckets.stream().noneMatch(bucket -> bucket.merging
+                            || bucket.getSnapshotCreateFuture()
+                            .map(future -> !future.isDone() || future.isCompletedExceptionally())
+                            .orElse(true)));
+                }
+            });
+        }
+
+        long queuedIndexes;
+        long distinctQueuedIndexes;
+        long mutableIndexes;
+        long loadedMetric;
+        synchronized (ts.tracker) {
+            TripleLongPriorityQueue queue = ts.tracker.getSharedBucketPriorityQueue();
+            List<long[]> tuples = new ArrayList<>();
+            while (!queue.isEmpty()) {
+                tuples.add(new long[]{queue.peekN1(), queue.peekN2(), queue.peekN3()});
+                queue.pop();
+            }
+            // Restore the queue as it was; the tuples are re-sorted by their timestamps.
+            for (long[] tuple : tuples) {
+                queue.add(tuple[0], tuple[1], tuple[2]);
+            }
+            queuedIndexes = tuples.size();
+            Set<String> distinct = new HashSet<>();
+            for (long[] tuple : tuples) {
+                distinct.add(tuple[1] + ":" + tuple[2]);
+            }
+            distinctQueuedIndexes = distinct.size();
+            mutableIndexes = ts.tracker.getLastMutableBucket().size();
+            loadedMetric = (long) ts.tracker.genTopicMetricMap()
+                    .get("pulsar_delayed_message_index_loaded").value;
+        }
+
+        assertEquals(queuedIndexes, distinctQueuedIndexes,
+                "merge must not leave duplicate positions in the shared queue");
+        assertEquals(loadedMetric, distinctQueuedIndexes + mutableIndexes);
+
+        ts.clockTime.set(10030L);
+        NavigableSet<Position> scheduledMessages = new TreeSet<>();
+        Awaitility.await().pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(1))
+                .atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            scheduledMessages.addAll(ts.tracker.getScheduledMessages(30));
+            assertEquals(scheduledMessages.size(), 30);
+        });
+        for (int i = 1; i <= 30; i++) {
+            assertEquals(scheduledMessages.pollFirst(), PositionFactory.create(i, i));
+        }
+        ts.tracker.close();
     }
 
     private ImmutableBucket createMergeableBucket(TrackerWithStorage trackerWithStorage, long startLedgerId,

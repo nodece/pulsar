@@ -68,6 +68,7 @@ import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherM
 import org.apache.pulsar.common.policies.data.stats.TopicMetricBean;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.LongBitmap;
+import org.apache.pulsar.common.util.collections.LongBitmaps;
 import org.apache.pulsar.common.util.collections.TripleLongPriorityQueue;
 
 @ThreadSafe
@@ -655,11 +656,11 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                     buckets.stream().map(ImmutableBucket::getAllSnapshotSegments).toList();
 
             return FutureUtil.waitForAll(getAllSnapshotFutures)
-                    .thenApply(__ -> {
-                        return CombinedSegmentDelayedIndexQueue.wrap(
-                                getAllSnapshotFutures.stream().map(CompletableFuture::join).toList());
-                    })
-                    .thenCompose(combinedDelayedIndexQueue -> {
+                    .thenCompose(__ -> {
+                        List<List<SnapshotSegment>> sourceSegments = getAllSnapshotFutures.stream()
+                                .map(CompletableFuture::join).toList();
+                        DelayedIndexQueue combinedDelayedIndexQueue =
+                                CombinedSegmentDelayedIndexQueue.wrap(sourceSegments);
                         synchronized (BucketDelayedDeliveryTracker.this) {
                             long createStartTime = System.currentTimeMillis();
                             stats.recordTriggerEvent(BucketDelayedMessageIndexStats.Type.create);
@@ -669,7 +670,8 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                                             maxIndexesPerBucketSnapshotSegment,
                                             sharedBucketPriorityQueue, combinedDelayedIndexQueue,
                                             buckets.get(0).getStartLedgerId(),
-                                            buckets.get(buckets.size() - 1).getEndLedgerId());
+                                            buckets.get(buckets.size() - 1).getEndLedgerId(),
+                                            collectAlreadyQueuedPositions(buckets, sourceSegments));
 
                             // Merge bit map to new bucket
                             Long2ObjectMap<LongBitmap> delayedIndexBitMap =
@@ -710,6 +712,32 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                         }
                     });
         });
+    }
+
+    /**
+     * Positions that a merge source already moved to the shared queue and that are still pending.
+     * Those queue entries survive the merge, so the merged bucket's first segment must not add them
+     * again. A pending position from an already-loaded segment is necessarily still queued: the
+     * dispatcher removes a queue entry only when it pops the position, and that pop also clears the
+     * index bit.
+     */
+    private Long2ObjectMap<LongBitmap> collectAlreadyQueuedPositions(List<ImmutableBucket> buckets,
+                                                                     List<List<SnapshotSegment>> sourceSegments) {
+        Long2ObjectMap<LongBitmap> positions = new Long2ObjectOpenHashMap<>();
+        for (int bucketIndex = 0; bucketIndex < buckets.size(); bucketIndex++) {
+            int loadedSegments = Math.min(buckets.get(bucketIndex).getCurrentSegmentEntryId(),
+                    sourceSegments.get(bucketIndex).size());
+            for (int segmentIndex = 0; segmentIndex < loadedSegments; segmentIndex++) {
+                for (DelayedIndex delayedIndex : sourceSegments.get(bucketIndex).get(segmentIndex).getIndexesList()) {
+                    long ledgerId = delayedIndex.getLedgerId();
+                    long entryId = delayedIndex.getEntryId();
+                    if (index.contains(ledgerId, entryId)) {
+                        positions.computeIfAbsent(ledgerId, __ -> LongBitmaps.create()).add(entryId);
+                    }
+                }
+            }
+        }
+        return positions;
     }
 
     @Override

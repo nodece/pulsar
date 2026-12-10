@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.delayed.bucket;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -56,13 +57,13 @@ class MutableBucket implements AutoCloseable {
             TripleLongPriorityQueue sharedQueue) {
         return createImmutableBucketAndAsyncPersistent(timeStepPerBucketSnapshotSegment,
                 maxIndexesPerBucketSnapshotSegment, sharedQueue,
-                TripleLongPriorityDelayedIndexQueue.wrap(priorityQueue), startLedgerId, endLedgerId);
+                TripleLongPriorityDelayedIndexQueue.wrap(priorityQueue), startLedgerId, endLedgerId, null);
     }
 
     Pair<ImmutableBucket, DelayedIndex> createImmutableBucketAndAsyncPersistent(
             final long timeStepPerBucketSnapshotSegment, final int maxIndexesPerBucketSnapshotSegment,
             TripleLongPriorityQueue sharedQueue, DelayedIndexQueue delayedIndexQueue, final long startLedgerId,
-            final long endLedgerId) {
+            final long endLedgerId, Long2ObjectMap<LongBitmap> alreadyQueuedPositions) {
             log.debug()
                     .attr("dispatcher", ctx.dispatcherName())
                     .attr("startLedgerId", startLedgerId)
@@ -100,8 +101,11 @@ class MutableBucket implements AutoCloseable {
 
             checkArgument(ledgerId >= startLedgerId && ledgerId <= endLedgerId);
 
-            // Move first segment of bucket snapshot to sharedBucketPriorityQueue
-            if (segmentMetadataList.size() == 0) {
+            // Move first segment of bucket snapshot to sharedBucketPriorityQueue. Positions that a
+            // merged source bucket had already moved there are skipped: the existing queue entry is
+            // still valid, and adding a second one would inflate the in-memory index count.
+            if (segmentMetadataList.size() == 0
+                    && !isAlreadyQueued(alreadyQueuedPositions, ledgerId, entryId)) {
                 sharedQueue.add(timestamp, ledgerId, entryId);
             }
 
@@ -222,5 +226,13 @@ class MutableBucket implements AutoCloseable {
             this.startLedgerId = ledgerId;
         }
         this.endLedgerId = ledgerId;
+    }
+
+    private static boolean isAlreadyQueued(Long2ObjectMap<LongBitmap> positions, long ledgerId, long entryId) {
+        if (positions == null) {
+            return false;
+        }
+        LongBitmap bitmap = positions.get(ledgerId);
+        return bitmap != null && bitmap.contains(entryId);
     }
 }
