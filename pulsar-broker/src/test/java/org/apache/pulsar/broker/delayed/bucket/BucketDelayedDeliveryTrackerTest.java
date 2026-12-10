@@ -969,34 +969,14 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             });
         }
 
-        long queuedIndexes;
-        long distinctQueuedIndexes;
+        long distinctQueuedIndexes = countDistinctQueuedIndexes(ts);
         long mutableIndexes;
         long loadedMetric;
         synchronized (ts.tracker) {
-            TripleLongPriorityQueue queue = ts.tracker.getSharedBucketPriorityQueue();
-            List<long[]> tuples = new ArrayList<>();
-            while (!queue.isEmpty()) {
-                tuples.add(new long[]{queue.peekN1(), queue.peekN2(), queue.peekN3()});
-                queue.pop();
-            }
-            // Restore the queue as it was; the tuples are re-sorted by their timestamps.
-            for (long[] tuple : tuples) {
-                queue.add(tuple[0], tuple[1], tuple[2]);
-            }
-            queuedIndexes = tuples.size();
-            Set<String> distinct = new HashSet<>();
-            for (long[] tuple : tuples) {
-                distinct.add(tuple[1] + ":" + tuple[2]);
-            }
-            distinctQueuedIndexes = distinct.size();
             mutableIndexes = ts.tracker.getLastMutableBucket().size();
             loadedMetric = (long) ts.tracker.genTopicMetricMap()
                     .get("pulsar_delayed_message_index_loaded").value;
         }
-
-        assertEquals(queuedIndexes, distinctQueuedIndexes,
-                "merge must not leave duplicate positions in the shared queue");
         assertEquals(loadedMetric, distinctQueuedIndexes + mutableIndexes);
 
         ts.clockTime.set(10030L);
@@ -1010,6 +990,86 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             assertEquals(scheduledMessages.pollFirst(), PositionFactory.create(i, i));
         }
         ts.tracker.close();
+    }
+
+    @Test
+    public void testMergeDeduplicatesPositionsFromLoadedSegments() throws Exception {
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 2, new MockBucketSnapshotStorage(), 2);
+        for (int i = 1; i <= 6; i++) {
+            assertTrue(ts.tracker.addMessage(i, i, 10000 + i));
+        }
+
+        // Deliver the first segment of bucket [1,5] and lazy-load its second segment. The loaded
+        // positions (3,3) and (4,4) stay pending and are already in the shared queue.
+        ts.clockTime.set(10002L);
+        NavigableSet<Position> delivered = new TreeSet<>();
+        Awaitility.await().pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(1))
+                .atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            delivered.addAll(ts.tracker.getScheduledMessages(2));
+            assertEquals(delivered.size(), 2);
+        });
+        assertEquals(delivered, new TreeSet<>(List.of(
+                PositionFactory.create(1, 1), PositionFactory.create(2, 2))));
+
+        for (int i = 7; i <= 18; i++) {
+            assertTrue(ts.tracker.addMessage(i, i, 10000 + i));
+            // Let each seal's trim+merge chain settle before the next add can trigger another one.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                synchronized (ts.tracker) {
+                    List<ImmutableBucket> buckets = List.copyOf(
+                            ts.tracker.getImmutableBuckets().asMapOfRanges().values());
+                    assertTrue(buckets.size() <= 2);
+                    assertTrue(buckets.stream().noneMatch(bucket -> bucket.merging
+                            || bucket.getSnapshotCreateFuture()
+                            .map(future -> !future.isDone() || future.isCompletedExceptionally())
+                            .orElse(true)));
+                }
+            });
+        }
+
+        long distinctQueuedIndexes = countDistinctQueuedIndexes(ts);
+        long mutableIndexes;
+        long loadedMetric;
+        synchronized (ts.tracker) {
+            mutableIndexes = ts.tracker.getLastMutableBucket().size();
+            loadedMetric = (long) ts.tracker.genTopicMetricMap()
+                    .get("pulsar_delayed_message_index_loaded").value;
+        }
+        assertEquals(loadedMetric, distinctQueuedIndexes + mutableIndexes);
+
+        ts.clockTime.set(10020L);
+        NavigableSet<Position> scheduledMessages = new TreeSet<>(delivered);
+        Awaitility.await().pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(1))
+                .atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            scheduledMessages.addAll(ts.tracker.getScheduledMessages(18));
+            assertEquals(scheduledMessages.size(), 18);
+        });
+        for (int i = 1; i <= 18; i++) {
+            assertEquals(scheduledMessages.pollFirst(), PositionFactory.create(i, i));
+        }
+        ts.tracker.close();
+    }
+
+    private long countDistinctQueuedIndexes(TrackerWithStorage ts) {
+        synchronized (ts.tracker) {
+            TripleLongPriorityQueue queue = ts.tracker.getSharedBucketPriorityQueue();
+            List<long[]> tuples = new ArrayList<>();
+            while (!queue.isEmpty()) {
+                tuples.add(new long[]{queue.peekN1(), queue.peekN2(), queue.peekN3()});
+                queue.pop();
+            }
+            // Restore the queue as it was; the tuples are re-sorted by their timestamps.
+            for (long[] tuple : tuples) {
+                queue.add(tuple[0], tuple[1], tuple[2]);
+            }
+            Set<String> distinct = new HashSet<>();
+            for (long[] tuple : tuples) {
+                distinct.add(tuple[1] + ":" + tuple[2]);
+            }
+            assertEquals(tuples.size(), distinct.size(),
+                    "merge must not leave duplicate positions in the shared queue");
+            return distinct.size();
+        }
     }
 
     private ImmutableBucket createMergeableBucket(TrackerWithStorage trackerWithStorage, long startLedgerId,
