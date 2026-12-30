@@ -18,55 +18,32 @@
  */
 package org.apache.pulsar.client.impl.schema.writer;
 
-import com.google.common.annotations.VisibleForTesting;
-import java.io.ByteArrayOutputStream;
 import org.apache.avro.Schema;
-import org.apache.avro.io.BinaryEncoder;
-import org.apache.avro.io.EncoderFactory;
 import org.apache.avro.reflect.ReflectData;
 import org.apache.avro.reflect.ReflectDatumWriter;
-import org.apache.pulsar.client.api.SchemaSerializationException;
 import org.apache.pulsar.client.api.schema.SchemaWriter;
 import org.apache.pulsar.client.impl.schema.AvroSchema;
 
+/**
+ * Writes objects as Avro. The writer keeps no buffer: the threads that share a schema encode at the
+ * same time, see {@link AvroEncodeBuffer}.
+ */
 public class AvroWriter<T> implements SchemaWriter<T> {
+
     private final ReflectDatumWriter<T> writer;
-    private final BinaryEncoder encoder;
-    private final ByteArrayOutputStream byteArrayOutputStream;
 
     public AvroWriter(Schema schema) {
         this(schema, false);
     }
 
     public AvroWriter(Schema schema, boolean jsr310ConversionEnabled) {
-        this.byteArrayOutputStream = new ByteArrayOutputStream();
-        this.encoder = EncoderFactory.get().binaryEncoder(this.byteArrayOutputStream, null);
         ReflectData reflectData = new ReflectData();
         AvroSchema.addLogicalTypeConversions(reflectData, jsr310ConversionEnabled);
         this.writer = new ReflectDatumWriter<>(schema, reflectData);
     }
 
-    @VisibleForTesting
-    public BinaryEncoder getEncoder() {
-        return this.encoder;
-    }
-
     @Override
-    public synchronized byte[] write(T message) {
-        byte[] outputBytes = null;
-        try {
-            writer.write(message, this.encoder);
-        } catch (Exception e) {
-            throw new SchemaSerializationException(e);
-        } finally {
-            try {
-                this.encoder.flush();
-                outputBytes = this.byteArrayOutputStream.toByteArray();
-            } catch (Exception ex) {
-                throw new SchemaSerializationException(ex);
-            }
-            this.byteArrayOutputStream.reset();
-        }
-        return outputBytes;
+    public byte[] write(T message) {
+        return AvroEncodeBuffer.encode(this.writer, message);
     }
 }

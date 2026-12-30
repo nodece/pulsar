@@ -18,37 +18,26 @@
  */
 package org.apache.pulsar.client.impl.schema.generic;
 
-import java.io.ByteArrayOutputStream;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericDatumWriter;
-import org.apache.avro.io.BinaryEncoder;
-import org.apache.avro.io.EncoderFactory;
-import org.apache.pulsar.client.api.SchemaSerializationException;
 import org.apache.pulsar.client.api.schema.GenericRecord;
 import org.apache.pulsar.client.api.schema.SchemaWriter;
+import org.apache.pulsar.client.impl.schema.writer.AvroEncodeBuffer;
 
+/**
+ * Writes generic records as Avro. The writer keeps no buffer: the threads that share a schema encode
+ * at the same time, see {@link AvroEncodeBuffer}.
+ */
 public class GenericAvroWriter implements SchemaWriter<GenericRecord> {
 
     private final GenericDatumWriter<org.apache.avro.generic.GenericRecord> writer;
-    private BinaryEncoder encoder;
-    private final ByteArrayOutputStream byteArrayOutputStream;
 
     public GenericAvroWriter(Schema schema) {
         this.writer = new GenericDatumWriter<>(schema);
-        this.byteArrayOutputStream = new ByteArrayOutputStream();
-        this.encoder = EncoderFactory.get().binaryEncoder(this.byteArrayOutputStream, null);
     }
 
     @Override
-    public synchronized byte[] write(GenericRecord message) {
-        try {
-            writer.write(((GenericAvroRecord) message).getAvroRecord(), this.encoder);
-            this.encoder.flush();
-            return this.byteArrayOutputStream.toByteArray();
-        } catch (Exception e) {
-            throw new SchemaSerializationException(e);
-        } finally {
-            this.byteArrayOutputStream.reset();
-        }
+    public byte[] write(GenericRecord message) {
+        return AvroEncodeBuffer.encode(this.writer, ((GenericAvroRecord) message).getAvroRecord());
     }
 }
