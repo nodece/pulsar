@@ -19,7 +19,9 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -31,11 +33,13 @@ import java.util.Base64;
 import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.HashingScheme;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.schema.KeyValueSchema;
 import org.apache.pulsar.client.api.schema.SchemaDefinition;
 import org.apache.pulsar.client.impl.schema.AvroSchema;
 import org.apache.pulsar.client.impl.schema.SchemaTestUtils;
 import org.apache.pulsar.common.schema.KeyValue;
 import org.apache.pulsar.common.schema.KeyValueEncodingType;
+import org.apache.pulsar.common.schema.SchemaIdUtil;
 import org.mockito.Mock;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -495,6 +499,55 @@ public class TypedMessageBuilderImplTest {
         } finally {
             second.getDataBuffer().release();
             second.recycle();
+        }
+    }
+
+    /**
+     * A key/value schema of the INLINE encoding returns one schema ID for both of its halves: the schema ID
+     * of the message is flagged as the one of a key/value schema.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testSchemaIdOfInlineKeyValueDataIsFlaggedAsKeyValue() {
+        producerBase = mock(ProducerBase.class);
+        KeyValueSchema<byte[], byte[]> schema = mock(KeyValueSchema.class);
+        when(schema.getSchemaInfo()).thenReturn(
+                Schema.KeyValue(Schema.BYTES, Schema.BYTES, KeyValueEncodingType.INLINE).getSchemaInfo());
+        when(schema.getKeyValueEncodingType()).thenReturn(KeyValueEncodingType.INLINE);
+        when(schema.encode(any(), any())).thenReturn(new EncodeData(new byte[] {1}, new byte[] {2}));
+
+        TypedMessageBuilderImpl<KeyValue<byte[], byte[]>> builder = new TypedMessageBuilderImpl<>(producerBase,
+                schema);
+        builder.value(new KeyValue<>(new byte[] {1}, new byte[] {1}));
+        MessageImpl<KeyValue<byte[], byte[]>> message =
+                (MessageImpl<KeyValue<byte[], byte[]>>) (MessageImpl<?>) builder.getMessage();
+        try {
+            assertEquals(builder.getMetadataBuilder().getSchemaId(),
+                    SchemaIdUtil.addMagicHeader(new byte[] {2}, true));
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    /** The schema ID that any other schema returns with its data is not the one of a key/value schema. */
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testSchemaIdOfOtherDataIsNotFlaggedAsKeyValue() {
+        producerBase = mock(ProducerBase.class);
+        Schema<byte[]> schema = mock(Schema.class);
+        when(schema.getSchemaInfo()).thenReturn(Schema.BYTES.getSchemaInfo());
+        when(schema.encode(any(), any())).thenReturn(new EncodeData(new byte[] {1}, new byte[] {3}));
+
+        TypedMessageBuilderImpl<byte[]> builder = new TypedMessageBuilderImpl<>(producerBase, schema);
+        builder.value(new byte[] {1});
+        MessageImpl<byte[]> message = (MessageImpl<byte[]>) builder.getMessage();
+        try {
+            assertEquals(builder.getMetadataBuilder().getSchemaId(),
+                    SchemaIdUtil.addMagicHeader(new byte[] {3}, false));
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
         }
     }
 

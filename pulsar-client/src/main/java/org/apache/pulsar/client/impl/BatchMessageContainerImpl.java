@@ -152,7 +152,7 @@ class BatchMessageContainerImpl extends AbstractBatchMessageContainer {
         }
         highestSequenceId = msg.getSequenceId();
         if (producer != null) {
-            ProducerImpl.LAST_SEQ_ID_PUSHED_UPDATER.getAndUpdate(producer, prev -> Math.max(prev, msg.getSequenceId()));
+            producer.raiseLastSequenceIdPushed(msg.getSequenceId());
         }
 
         return isBatchFull();

@@ -29,7 +29,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -104,24 +103,21 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
         } else if (value == null) {
             getOrCreateMetadata().setNullValue(true);
         } else {
-            AtomicBoolean isKeyValueSchema = new AtomicBoolean(false);
-            getKeyValueSchema().map(keyValueSchema -> {
-                isKeyValueSchema.set(true);
-                if (keyValueSchema.getKeyValueEncodingType() == KeyValueEncodingType.SEPARATED) {
-                    setSeparateKeyValue(value, keyValueSchema);
-                    return this;
-                } else {
-                    return null;
-                }
-            }).orElseGet(() -> {
+            // Only the SEPARATED encoding of a key/value schema carries the key apart from the value. With
+            // the INLINE encoding, as with any other schema, the whole value is encoded, and the schema ID
+            // of the encoded data, if there is one, belongs to the key/value schema.
+            Optional<KeyValueSchema<?, ?>> keyValueSchema = getKeyValueSchema();
+            if (keyValueSchema.isPresent()
+                    && keyValueSchema.get().getKeyValueEncodingType() == KeyValueEncodingType.SEPARATED) {
+                setSeparateKeyValue(value, keyValueSchema.get());
+            } else {
                 EncodeData encodeData = schema.encode(getTopic(), value);
                 content = ByteBuffer.wrap(encodeData.data());
                 if (encodeData.hasSchemaId()) {
                     getOrCreateMetadata().setSchemaId(
-                            SchemaIdUtil.addMagicHeader(encodeData.schemaId(), isKeyValueSchema.get()));
+                            SchemaIdUtil.addMagicHeader(encodeData.schemaId(), keyValueSchema.isPresent()));
                 }
-                return this;
-            });
+            }
         }
 
         if (txn == null) {

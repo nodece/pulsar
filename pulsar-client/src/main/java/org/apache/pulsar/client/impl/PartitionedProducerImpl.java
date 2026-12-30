@@ -284,9 +284,13 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
 
     @Override
     CompletableFuture<MessageId> internalSendWithTxnAsync(Message<?> message, Transaction txn) {
-        CompletableFuture<MessageId> completableFuture = new CompletableFuture<>();
-        if (txn != null && !((TransactionImpl) txn).checkIfOpen(completableFuture)) {
-            return completableFuture;
+        if (txn != null) {
+            // Only a transaction that is not open is answered with a future of its own: a send without a
+            // transaction, or with an open one, returns the future of the partition producer.
+            CompletableFuture<MessageId> completableFuture = new CompletableFuture<>();
+            if (!((TransactionImpl) txn).checkIfOpen(completableFuture)) {
+                return completableFuture;
+            }
         }
         int partition = routerPolicy.choosePartition(message, topicMetadata);
         checkArgument(partition >= 0 && partition < topicMetadata.numPartitions(),

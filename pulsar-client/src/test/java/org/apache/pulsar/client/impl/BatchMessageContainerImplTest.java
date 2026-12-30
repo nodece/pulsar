@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -190,6 +191,33 @@ public class BatchMessageContainerImplTest {
 
         addMessagesAndCreateOpSendMsg(batchMessageContainer, 10);
         assertEquals(batchMessageContainer.getMaxMessagesNum(), 200);
+    }
+
+    @Test
+    public void testAddRaisesTheLastSequenceIdPushedOfTheProducerToTheHighestMessage() throws Exception {
+        ProducerImpl<?> producer = createTestProducer();
+        doCallRealMethod().when(producer).raiseLastSequenceIdPushed(anyLong());
+        BatchMessageContainerImpl batchMessageContainer = new BatchMessageContainerImpl(producer);
+        ArrayList<MessageImpl<?>> messages = new ArrayList<>();
+        try {
+            MessageImpl<?> first = createMessage(7);
+            MessageImpl<?> second = createMessage(3);
+            MessageImpl<?> third = createMessage(9);
+            messages.add(first);
+            messages.add(second);
+            messages.add(third);
+
+            batchMessageContainer.add(first, null);
+            assertEquals(producer.lastSequenceIdPushed, 7);
+            // A message that was given a lower sequence ID does not move it back.
+            batchMessageContainer.add(second, null);
+            assertEquals(producer.lastSequenceIdPushed, 7);
+            batchMessageContainer.add(third, null);
+            assertEquals(producer.lastSequenceIdPushed, 9);
+        } finally {
+            batchMessageContainer.discard(null);
+            messages.forEach(ReferenceCountUtil::safeRelease);
+        }
     }
 
     @Test

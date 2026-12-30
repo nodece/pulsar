@@ -1002,7 +1002,10 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     boolean populateMessageSchema(MessageImpl<?> msg, SendCallback callback) {
         MessageMetadata msgMetadataBuilder = msg.getMessageBuilder();
         if (msg.getSchemaInternal() == schema && !registeredWithoutSchemaForAutoProduceBytes) {
-            schemaVersion.ifPresent(v -> msgMetadataBuilder.setSchemaVersion(v));
+            byte[] version = schemaVersion.orElse(null);
+            if (version != null) {
+                msgMetadataBuilder.setSchemaVersion(version);
+            }
             msg.setSchemaState(MessageImpl.SchemaState.Ready);
             return true;
         }
@@ -1380,7 +1383,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 }
                 client.getMemoryLimitController().reserveMemory(payloadSize);
             } else {
-                if (!semaphore.map(Semaphore::tryAcquire).orElse(true)) {
+                if (semaphore.isPresent() && !semaphore.get().tryAcquire()) {
                     pendingQueueFullCounter.incrementAndGet();
                     callback.sendComplete(new PulsarClientException.ProducerQueueIsFullError(
                             "Producer send queue is full", sequenceId), null);
@@ -3072,6 +3075,18 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         if (op.msg != null) {
             LAST_SEQ_ID_PUSHED_UPDATER.getAndUpdate(this,
                     last -> Math.max(last, getHighestSequenceId(op)));
+        }
+    }
+
+    /**
+     * Raises {@link #lastSequenceIdPushed} to {@code sequenceId} when it is lower. It does what an
+     * {@code AtomicLongFieldUpdater.getAndUpdate} with {@code Math::max} does, without making an update
+     * function for every message that is added to a batch.
+     */
+    void raiseLastSequenceIdPushed(long sequenceId) {
+        long last = lastSequenceIdPushed;
+        while (last < sequenceId && !LAST_SEQ_ID_PUSHED_UPDATER.compareAndSet(this, last, sequenceId)) {
+            last = lastSequenceIdPushed;
         }
     }
 

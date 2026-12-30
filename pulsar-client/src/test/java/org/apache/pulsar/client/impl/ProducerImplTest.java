@@ -67,6 +67,9 @@ import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1315,6 +1318,42 @@ public class ProducerImplTest {
                 .useConstructor(client, "persistent://public/default/producer-impl-test", conf,
                         new CompletableFuture<>(), 0, schema, interceptors, Optional.empty())
                 .defaultAnswer(CALLS_REAL_METHODS));
+    }
+
+    @Test(timeOut = 30000)
+    public void testRaiseLastSequenceIdPushedOnlyMovesForward() throws Exception {
+        ProducerImpl<byte[]> producer = constructProducer(mockedPulsarClient(), new ProducerConfigurationData());
+
+        producer.raiseLastSequenceIdPushed(42);
+        assertEquals(producer.lastSequenceIdPushed, 42);
+        // A message that was given a lower sequence ID does not move it back.
+        producer.raiseLastSequenceIdPushed(7);
+        assertEquals(producer.lastSequenceIdPushed, 42);
+        producer.raiseLastSequenceIdPushed(43);
+        assertEquals(producer.lastSequenceIdPushed, 43);
+
+        // Threads that send through one producer each raise it from what they read: what remains is the
+        // highest sequence ID any of them passed.
+        int threads = 8;
+        int raises = 10_000;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<?>> sends = new ArrayList<>();
+            for (int thread = 0; thread < threads; thread++) {
+                long lowest = (long) thread * raises;
+                sends.add(executor.submit(() -> {
+                    for (int i = 0; i < raises; i++) {
+                        producer.raiseLastSequenceIdPushed(lowest + i);
+                    }
+                }));
+            }
+            for (Future<?> send : sends) {
+                send.get();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        assertEquals(producer.lastSequenceIdPushed, (long) threads * raises - 1);
     }
 
     private static BaseCommand parseCommand(ByteBuf frame) {
