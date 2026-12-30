@@ -68,6 +68,12 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
     private final MessageMetadata msgMetadata;
     private ClientCnx cnx;
     private ByteBuf payload;
+    /**
+     * The payload of an out-going typed message, as its schema encoded it. The message has this array and
+     * no {@link #payload} until something asks for the buffer with {@link #getDataBuffer()}: a message that
+     * joins a batch is copied from the array, and no buffer is ever made for it.
+     */
+    private byte[] payloadArray;
 
     private Schema<T> schema;
 
@@ -100,6 +106,26 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
             String topic) {
         @SuppressWarnings("unchecked")
         MessageImpl<T> msg = (MessageImpl<T>) RECYCLER.get();
+        initOutgoingMessage(msg, msgMetadata, schema, topic);
+        msg.payload = Unpooled.wrappedBuffer(payload);
+        msg.uncompressedSize = payload.remaining();
+        return msg;
+    }
+
+    // Constructor for out-going message whose payload is the array that its schema encoded it into. The
+    // buffer of the payload is made by the first call to getDataBuffer(), see payloadArray.
+    static <T> MessageImpl<T> create(MessageMetadata msgMetadata, byte[] payload, Schema<T> schema,
+            String topic) {
+        @SuppressWarnings("unchecked")
+        MessageImpl<T> msg = (MessageImpl<T>) RECYCLER.get();
+        initOutgoingMessage(msg, msgMetadata, schema, topic);
+        msg.payloadArray = payload;
+        msg.uncompressedSize = payload.length;
+        return msg;
+    }
+
+    private static <T> void initOutgoingMessage(MessageImpl<T> msg, MessageMetadata msgMetadata, Schema<T> schema,
+            String topic) {
         // copyFrom copies present fields and appends repeated fields without clearing the destination.
         msg.msgMetadata.clear();
         // A plain typed builder has no metadata until a metadata field is set or accessed.
@@ -109,12 +135,11 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         msg.messageId = null;
         msg.topic = topic;
         msg.cnx = null;
-        msg.payload = Unpooled.wrappedBuffer(payload);
+        msg.payload = null;
         msg.properties = null;
         msg.schema = schema;
         msg.schemaHash = SchemaHash.of(schema);
-        msg.uncompressedSize = payload.remaining();
-        return msg;
+        msg.payloadArray = null;
     }
 
     // Constructor for incoming message
@@ -405,7 +430,11 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         if (msgMetadata.isNullValue()) {
             return null;
         }
-        return ByteBufUtil.getBytes(payload, payload.readerIndex(), payload.readableBytes(), false);
+        ByteBuf buffer = payload;
+        // The array is copied as well: the caller may change what getData() returns.
+        return buffer != null
+                ? ByteBufUtil.getBytes(buffer, buffer.readerIndex(), buffer.readableBytes(), false)
+                : payloadArray.clone();
     }
 
     @Override
@@ -413,7 +442,61 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         if (msgMetadata.isNullValue()) {
             return 0;
         }
-        return payload.readableBytes();
+        return getPayloadSize();
+    }
+
+    /**
+     * The bytes of the payload that are left to read. It is what {@code getDataBuffer().readableBytes()}
+     * returns, without making that buffer for a message whose payload is only an array.
+     */
+    int getPayloadSize() {
+        ByteBuf buffer = payload;
+        return buffer != null ? buffer.readableBytes() : payloadArray.length;
+    }
+
+    /**
+     * The buffer of the payload once it has been made, or null while the payload of an out-going typed
+     * message is only an array.
+     */
+    ByteBuf dataBufferIfMade() {
+        return payload;
+    }
+
+    /**
+     * The payload as the array its schema encoded it into. It is the payload only while no buffer was
+     * made for the message, see {@link #dataBufferIfMade()}.
+     */
+    byte[] getPayloadArray() {
+        return payloadArray;
+    }
+
+    /**
+     * The buffer of the payload with a reference for the sender, made now when the message had none. It
+     * is {@code getDataBuffer().retain()}, which the sender calls for a message that had its buffer
+     * before the send.
+     */
+    ByteBuf dataBufferForSender() {
+        ByteBuf buffer = getDataBuffer();
+        buffer.retain();
+        return buffer;
+    }
+
+    /** Keeps the buffer of the payload for the sender, when the message has one. */
+    void retainDataBuffer() {
+        ByteBuf buffer = payload;
+        if (buffer != null) {
+            buffer.retain();
+        }
+    }
+
+    /** Appends the payload to {@code target}. */
+    void writePayloadTo(ByteBuf target) {
+        ByteBuf buffer = payload;
+        if (buffer != null) {
+            target.writeBytes(buffer);
+        } else {
+            target.writeBytes(payloadArray);
+        }
     }
 
     public Schema<T> getSchemaInternal() {
@@ -541,7 +624,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         } catch (ArrayIndexOutOfBoundsException e) {
             // It usually means the message was produced without schema check while the message is not compatible with
             // the current schema. Therefore, convert it to SchemaSerializationException with a better description.
-            final int payloadSize = payload.readableBytes();
+            final int payloadSize = getPayloadSize();
             throw new SchemaSerializationException("payload (" + payloadSize + " bytes) cannot be decoded with schema "
                     + new String(schema.getSchemaInfo().getSchema(), StandardCharsets.UTF_8));
         }
@@ -573,7 +656,8 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         if (msgMetadata.isNullValue()) {
             return null;
         }
-        return this.payload.nioBuffer();
+        ByteBuf buffer = payload;
+        return buffer != null ? buffer.nioBuffer() : ByteBuffer.wrap(payloadArray);
     }
 
     @SuppressWarnings("unchecked")
@@ -642,8 +726,16 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         return null;
     }
 
+    /**
+     * The buffer of the payload. The payload of a message that a typed builder made is an array until the
+     * first call of this method, which wraps that array: a message that joins a batch never needs the buffer.
+     */
     public ByteBuf getDataBuffer() {
-        return payload;
+        ByteBuf buffer = payload;
+        if (buffer == null) {
+            buffer = payload = Unpooled.wrappedBuffer(payloadArray);
+        }
+        return buffer;
     }
 
     @Override
@@ -760,6 +852,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         messageId = null;
         topic = null;
         payload = null;
+        payloadArray = null;
         encryptionCtx = null;
         redeliveryCount = 0;
         uncompressedSize = 0;

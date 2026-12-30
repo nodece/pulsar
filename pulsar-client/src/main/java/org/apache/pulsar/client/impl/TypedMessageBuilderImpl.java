@@ -48,13 +48,14 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
 
     private static final long serialVersionUID = 0L;
 
-    private static final ByteBuffer EMPTY_CONTENT = ByteBuffer.allocate(0);
+    private static final byte[] EMPTY_CONTENT = new byte[0];
 
     private final transient ProducerBase<?> producer;
     // Plain payloads need no builder metadata; emitted messages still own their metadata copy.
     private transient MessageMetadata msgMetadata;
     private final transient Schema<T> schema;
-    private transient ByteBuffer content;
+    // The encoded payload. A message that joins a batch is copied from this array: no buffer is made for it.
+    private transient byte[] content;
     private final transient TransactionImpl txn;
     private transient T value;
     private transient EncodeData encodedValue;
@@ -76,10 +77,9 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
     /** Encode before deferring a send. A schema may return the caller's mutable byte array. */
     public void snapshotValue() {
         beforeSend();
-        // beforeSend already stored key/value and schema ID metadata on this builder.
-        byte[] payload = new byte[content.remaining()];
-        content.duplicate().get(payload);
-        encodedValue = new EncodeData(payload);
+        // beforeSend already stored key/value and schema ID metadata on this builder. The array is copied:
+        // a schema may return the caller's mutable byte array.
+        encodedValue = new EncodeData(content.clone());
         value = null;
     }
 
@@ -97,7 +97,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
         }
 
         if (encodedValue != null) {
-            content = ByteBuffer.wrap(encodedValue.data());
+            content = encodedValue.data();
             if (encodedValue.hasSchemaId()) {
                 getOrCreateMetadata().setSchemaId(SchemaIdUtil.addMagicHeader(encodedValue.schemaId(), false));
             }
@@ -115,7 +115,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
                 }
             }).orElseGet(() -> {
                 EncodeData encodeData = schema.encode(getTopic(), value);
-                content = ByteBuffer.wrap(encodeData.data());
+                content = encodeData.data();
                 if (encodeData.hasSchemaId()) {
                     getOrCreateMetadata().setSchemaId(
                             SchemaIdUtil.addMagicHeader(encodeData.schemaId(), isKeyValueSchema.get()));
@@ -350,7 +350,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
     }
 
     public ByteBuffer getContent() {
-        return content;
+        return ByteBuffer.wrap(content);
     }
 
     private Optional<KeyValueSchema<?, ?>> getKeyValueSchema() {
@@ -385,7 +385,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
         // set value as the payload
         if (keyValue.getValue() != null) {
             valueEncoded = keyValueSchema.getValueSchema().encode(getTopic(), keyValue.getValue());
-            content = ByteBuffer.wrap(valueEncoded.data());
+            content = valueEncoded.data();
         } else {
             getOrCreateMetadata().setNullValue(true);
         }

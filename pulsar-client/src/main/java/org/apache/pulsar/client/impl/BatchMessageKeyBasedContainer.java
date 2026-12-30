@@ -71,7 +71,7 @@ class BatchMessageKeyBasedContainer extends AbstractBatchMessageContainer {
         // no need to update the stats.
         if (!batchMessageContainer.isEmpty()) {
             numMessagesInBatch++;
-            currentBatchSizeBytes += msg.getDataBuffer().readableBytes();
+            currentBatchSizeBytes += msg.getPayloadSize();
         } else {
             // A failed first add clears the child. Keeping it would make later flushes build an empty batch.
             batches.remove(key);

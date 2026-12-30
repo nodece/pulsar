@@ -81,7 +81,9 @@ import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.apache.pulsar.client.api.BatcherBuilder;
+import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.CryptoKeyReader;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageCrypto;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
@@ -1317,6 +1319,184 @@ public class ProducerImplTest {
                 .defaultAnswer(CALLS_REAL_METHODS));
     }
 
+    @DataProvider
+    public Object[][] interceptorAsksForPayloadBuffer() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * The payload of a typed message that joins a batch is copied from its array: no buffer is made for it,
+     * and the sender retains and releases nothing for it. An interceptor can ask for the buffer all the
+     * same: the message then counts its references as a message that was built with a buffer.
+     */
+    @Test(dataProvider = "interceptorAsksForPayloadBuffer")
+    public void testTypedMessageThatJoinsABatchGetsNoPayloadBuffer(boolean interceptorAsksForBuffer) {
+        List<ByteBuf> askedFor = new ArrayList<>();
+        ProducerInterceptor interceptor = new ProducerInterceptor() {
+            @Override
+            public void close() {}
+
+            @Override
+            public boolean eligible(Message<?> message) {
+                return true;
+            }
+
+            @Override
+            public Message<?> beforeSend(Producer<?> producer, Message<?> message) {
+                if (interceptorAsksForBuffer) {
+                    askedFor.add(((MessageImpl<?>) message).getDataBuffer());
+                }
+                return message;
+            }
+
+            @Override
+            public void onSendAcknowledgement(Producer<?> producer, Message<?> message, MessageId msgId,
+                    Throwable exception) {}
+        };
+        MemoryLimitController memory = new MemoryLimitController(0);
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setProducerName("typed-batch-test");
+        conf.setMaxPendingMessages(10);
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(memory);
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ProducerImpl<byte[]> producer = interceptorAsksForBuffer
+                ? constructProducer(client, conf, new ProducerInterceptors(Collections.singletonList(interceptor)))
+                : constructProducer(client, conf);
+        producer.setState(HandlerState.State.Ready);
+        List<MessageImpl<byte[]>> messages = new ArrayList<>();
+        List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+        try {
+            for (int i = 0; i < 3; i++) {
+                MessageImpl<byte[]> message =
+                        (MessageImpl<byte[]>) ((TypedMessageBuilderImpl<byte[]>) producer.newMessage()
+                                .value(new byte[] {(byte) i})).getMessage();
+                messages.add(message);
+                sends.add(producer.internalSendAsync(message));
+                // Once the message is in the batch, only the message itself holds its buffer, if it has one.
+                assertEquals(messages.get(i).getPayload() != null, interceptorAsksForBuffer);
+                if (interceptorAsksForBuffer) {
+                    assertEquals(messages.get(i).getPayload().refCnt(), 1);
+                }
+            }
+            assertEquals(askedFor.size(), interceptorAsksForBuffer ? 3 : 0);
+
+            producer.flushAsync();
+            OpSendMsg op = producer.pendingMessages.peek();
+            assertThat(op).isNotNull();
+            assertThat(op.msgs).containsExactly(messages.get(0), messages.get(1), messages.get(2));
+            producer.ackReceived(null, op.sequenceId, op.highestSequenceId, 1L, 1L);
+            sends.forEach(send -> assertThat(send).isCompleted());
+            // The buffer of a message is released with its send.
+            askedFor.forEach(buffer -> assertEquals(buffer.refCnt(), 0));
+            assertThat(memory.currentUsage()).isZero();
+            assertEquals(producer.availableSendPermitsForTesting(), 10);
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+        }
+    }
+
+    @DataProvider
+    public Object[][] ownSendCompression() {
+        return new Object[][] {{CompressionType.NONE}, {CompressionType.LZ4}};
+    }
+
+    /**
+     * A typed message that is sent on its own gets a buffer for its payload, with the reference that the
+     * sender holds until the message is acknowledged. What reaches the wire takes that reference: the frame
+     * of a message that is not compressed, the codec of a message that is.
+     */
+    @Test(dataProvider = "ownSendCompression")
+    public void testTypedMessageSentOnItsOwnGetsAPayloadBuffer(CompressionType compressionType) {
+        MemoryLimitController memory = new MemoryLimitController(0);
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setProducerName("typed-own-send-test");
+        conf.setBatchingEnabled(false);
+        conf.setCompressionType(compressionType);
+        conf.setMaxPendingMessages(10);
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(memory);
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(HandlerState.State.Ready);
+        byte[] data = new byte[2 * conf.getCompressMinMsgBodySize()];
+        try {
+            MessageImpl<byte[]> message =
+                    (MessageImpl<byte[]>) ((TypedMessageBuilderImpl<byte[]>) producer.newMessage().value(data))
+                            .getMessage();
+            assertThat((Object) message.getPayload()).isNull();
+            CompletableFuture<MessageId> send = producer.internalSendAsync(message);
+
+            // The message holds one reference to its buffer, the sender the other one.
+            ByteBuf buffer = message.getPayload();
+            assertThat((Object) buffer).isNotNull();
+            assertEquals(buffer, Unpooled.wrappedBuffer(data));
+            OpSendMsg op = producer.pendingMessages.peek();
+            assertThat(op).isNotNull();
+            ByteBuf onTheWire = op.cmd.getSecond();
+            if (compressionType == CompressionType.NONE) {
+                assertSame(onTheWire, buffer);
+                assertEquals(buffer.refCnt(), 2);
+            } else {
+                // The codec gave back another buffer, and kept the reference of the sender for its input.
+                assertThat(onTheWire).isNotSameAs(buffer);
+                assertEquals(buffer.refCnt(), 1);
+                assertEquals(onTheWire.refCnt(), 1);
+                assertThat(onTheWire.readableBytes()).isLessThan(data.length);
+            }
+
+            producer.ackReceived(null, op.sequenceId, op.highestSequenceId, 1L, 1L);
+            assertThat(send).isCompleted();
+            assertEquals(buffer.refCnt(), 0);
+            assertEquals(onTheWire.refCnt(), 0);
+            assertThat(memory.currentUsage()).isZero();
+            assertEquals(producer.availableSendPermitsForTesting(), 10);
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+        }
+    }
+
+    @DataProvider
+    public Object[][] messageWaitingForItsSchemaIs() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /**
+     * A typed message of a producer that batches waits for the schema of its value when that is not known
+     * yet. It is sent on its own: the sender makes the buffer of its payload with its own reference, which
+     * the frame takes once the schema is known, or the failure of the message.
+     */
+    @Test(dataProvider = "messageWaitingForItsSchemaIs")
+    public void testTypedMessageWaitingForItsSchemaGetsAPayloadBuffer(boolean acknowledged) throws Exception {
+        try (SchemaRetryFixture fixture = new SchemaRetryFixture(false, true)) {
+            MessageImpl<String> message = (MessageImpl<String>) ((TypedMessageBuilderImpl<String>)
+                    fixture.producer.newMessage(Schema.STRING).value("blocked")).getMessage();
+            CompletableFuture<MessageId> send = fixture.producer.internalSendAsync(message);
+
+            // The message holds one reference to its buffer, the sender the other one until its frame is built.
+            ByteBuf buffer = message.getPayload();
+            assertThat((Object) buffer).isNotNull();
+            assertEquals(buffer, Unpooled.wrappedBuffer("blocked".getBytes(StandardCharsets.UTF_8)));
+            assertEquals(buffer.refCnt(), 2);
+            OpSendMsg op = fixture.producer.pendingMessages.peek();
+            assertThat(op).isNotNull();
+            assertSame(op.pendingPayload, buffer);
+
+            if (acknowledged) {
+                fixture.requests.get(0).complete(new byte[] {1});
+                assertSame(op.cmd.getSecond(), buffer);
+                assertEquals(buffer.refCnt(), 2);
+                fixture.producer.ackReceived(fixture.cnx, 0, 0, 1, 0);
+                assertThat(send).isCompleted();
+            } else {
+                fixture.producer.failPendingMessages(null,
+                        new PulsarClientException.TimeoutException("send timed out"));
+                assertThat(send).isCompletedExceptionally();
+            }
+            assertEquals(buffer.refCnt(), 0);
+        }
+    }
+
     private static BaseCommand parseCommand(ByteBuf frame) {
         try {
             frame.skipBytes(4);
@@ -1642,13 +1822,17 @@ public class ProducerImplTest {
         private final AtomicInteger writes = new AtomicInteger();
 
         private SchemaRetryFixture(boolean replicationProducer) {
+            this(replicationProducer, false);
+        }
+
+        private SchemaRetryFixture(boolean replicationProducer, boolean batchingEnabled) {
             PulsarClientImpl client = mockedPulsarClient();
             when(client.getMemoryLimitController()).thenReturn(new MemoryLimitController(0));
             when(client.getClientClock()).thenReturn(Clock.systemUTC());
             client.getConfiguration().setInitialBackoffIntervalNanos(TimeUnit.MILLISECONDS.toNanos(100));
             client.getConfiguration().setMaxBackoffIntervalNanos(TimeUnit.MILLISECONDS.toNanos(400));
             ProducerConfigurationData conf = new ProducerConfigurationData();
-            conf.setBatchingEnabled(false);
+            conf.setBatchingEnabled(batchingEnabled);
             conf.setSendTimeoutMs(0);
             conf.setProducerName("schema-retry");
             conf.setReplProducer(replicationProducer);

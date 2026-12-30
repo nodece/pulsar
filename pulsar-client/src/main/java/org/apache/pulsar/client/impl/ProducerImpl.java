@@ -422,13 +422,13 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
         MessageImpl<?> interceptorMessage = (MessageImpl) beforeSend(message);
         // Retain the buffer used by interceptors callback to get message. Buffer will release after complete
-        // interceptors.
-        interceptorMessage.getDataBuffer().retain();
+        // interceptors. A typed message has no buffer until something asks for it.
+        interceptorMessage.retainDataBuffer();
         if (interceptors != null) {
             interceptorMessage.getProperties();
         }
 
-        int msgSize = interceptorMessage.getDataBuffer().readableBytes();
+        int msgSize = interceptorMessage.getPayloadSize();
         pendingMessagesUpDownCounter.increment();
         pendingBytesUpDownCounter.add(msgSize);
 
@@ -498,10 +498,6 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             long latencyNanos = System.nanoTime() - createdAt;
             pendingMessagesUpDownCounter.decrement();
             pendingBytesUpDownCounter.subtract(msgSize);
-            ByteBuf payload = msg.getDataBuffer();
-            if (payload == null) {
-                log.error("Payload is null when calling onSendComplete, which is not expected.");
-            }
             try {
                 if (e != null) {
                     latencyHistogram.recordFailure(latencyNanos);
@@ -516,7 +512,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     sendCallback.getFuture().complete(msg.getMessageId());
                 }
             } finally {
-                ReferenceCountUtil.safeRelease(payload);
+                // The buffer of the payload, when the message has one: the payload of a typed message that
+                // joined a batch was copied from its array, and no buffer was made for it.
+                ReferenceCountUtil.safeRelease(msg.dataBufferIfMade());
             }
         }
 
@@ -580,21 +578,28 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
      *     </ol>
      *   </li>
      * </ul>
+     *
+     * <p>A typed message whose payload is still only an array, see {@link MessageImpl#getDataBuffer()}, gets
+     * that second reference where the message is sent on its own.</p>
      */
     public void sendAsync(Message<?> message, SendCallback callback) {
         checkArgument(message instanceof MessageImpl);
         MessageImpl<?> msg = (MessageImpl<?>) message;
         MessageMetadata msgMetadata = msg.getMessageBuilder();
-        ByteBuf payload = msg.getDataBuffer();
-        final int uncompressedSize = payload.readableBytes();
+        // The payload of a typed message is an array until something asks for its buffer, see
+        // MessageImpl#getDataBuffer(). A message that joins a batch is copied from the array: the
+        // producer holds no buffer for it, and releases nothing for it below. A message that is sent on
+        // its own gets its buffer where that is decided.
+        ByteBuf payload = msg.dataBufferIfMade();
+        final int uncompressedSize = msg.getPayloadSize();
 
         if (!isValidProducerState(callback, message.getSequenceId())) {
-            payload.release();
+            release(payload);
             return;
         }
 
         if (!canEnqueueRequest(callback, message.getSequenceId(), uncompressedSize)) {
-            payload.release();
+            release(payload);
             return;
         }
 
@@ -604,6 +609,12 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         // Batch will be compressed when closed
         // If a message has a delayed delivery time, we'll always send it individually
         if (!isBatchMessagingEnabled() || msgMetadata.hasDeliverAtTime()) {
+            // The message is sent on its own: its payload is handled as a buffer from here on. The sender
+            // takes its reference when it makes the buffer, as internalSendAsync does for a message that
+            // had one: the frame of the message keeps that reference until the message is acknowledged.
+            if (payload == null) {
+                compressedPayload = payload = msg.dataBufferForSender();
+            }
             if (payload.readableBytes() > conf.getCompressMinMsgBodySize()) {
                 try {
                     compressedPayload = applyCompressionOrReleaseSource(payload);
@@ -642,12 +653,12 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                                     topic),
                             msg.getSequenceId());
             completeCallbackAndReleaseSemaphore(uncompressedSize, callback, invalidMessageException);
-            compressedPayload.release();
+            release(compressedPayload);
             return;
         }
 
         if (!populateMessageSchema(msg, callback)) {
-            compressedPayload.release();
+            release(compressedPayload);
             return;
         }
 
@@ -674,11 +685,18 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                                                 + "exceeds %d bytes", producerName, topic,
                                         msgMetadata.getSerializedSize(), getMaxMessageSize()));
                 completeCallbackAndReleaseSemaphore(uncompressedSize, callback, invalidMessageException);
-                compressedPayload.release();
+                release(compressedPayload);
                 return;
             }
             payloadChunkSize = Math.min(chunkMaxMessageSize, payloadChunkSize);
-            totalChunks = MathUtils.ceilDiv(Math.max(1, compressedPayload.readableBytes()), payloadChunkSize);
+            totalChunks = MathUtils.ceilDiv(
+                    Math.max(1, compressedPayload != null ? compressedPayload.readableBytes() : uncompressedSize),
+                    payloadChunkSize);
+        }
+
+        // A message that is chunked, or that cannot join a batch, is sent on its own as well.
+        if (payload == null && !(canAddToBatch(msg) && totalChunks <= 1)) {
+            compressedPayload = payload = msg.dataBufferForSender();
         }
 
         boolean sendOrderOwned = false;
@@ -710,7 +728,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             }
             if (reacquireReservation) {
                 if (!canEnqueueRequest(callback, message.getSequenceId(), uncompressedSize)) {
-                    compressedPayload.release();
+                    release(compressedPayload);
                     return;
                 }
             }
@@ -719,7 +737,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             for (int i = 0; i < (totalChunks - 1); i++) {
                 if (!conf.isBlockIfQueueFull() && !canEnqueueRequest(callback, message.getSequenceId(),
                         0 /* The memory was already reserved */)) {
-                    compressedPayload.release();
+                    release(compressedPayload);
                     client.getMemoryLimitController().releaseMemory(uncompressedSize);
                     semaphoreRelease(i + 1);
                     return;
@@ -750,7 +768,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     }
                     if (chunkId > 0 && conf.isBlockIfQueueFull() && !canEnqueueRequest(callback,
                             message.getSequenceId(), 0 /* The memory was already reserved */)) {
-                        compressedPayload.release();
+                        release(compressedPayload);
                         // In blocking mode canEnqueueRequest only fails on interruption, before taking this
                         // chunk's permit (and the memory was reserved once for the whole message, the ops of the
                         // earlier chunks carry no share): release the full reservation here and no permits -
@@ -768,7 +786,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         try {
                             serializeAndSendMessage(msg, payload, sequenceId, uuid, chunkId, totalChunks,
                                     readStartIndex, payloadChunkSize, compressedPayload, compressed,
-                                    compressedPayload.readableBytes(), callback, chunkedMessageCtx, messageId);
+                                    // A message that joins a batch is not compressed here.
+                                    compressedPayload != null ? compressedPayload.readableBytes() : uncompressedSize,
+                                    callback, chunkedMessageCtx, messageId);
                         } catch (Throwable t) {
                             // For chunked persistent messages the last chunk's slice is never retained, so the base
                             // payload's own ref-count claim is the vehicle that releases it. A failure on any earlier
@@ -911,7 +931,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 // terminal state since. It fails the messages it holds as it ends and no longer schedules batch
                 // flushes: a message added now would sit in the batch, and its send would not complete. Fail it, as
                 // processOpSendMsg fails a message sent on its own.
-                payload.release();
+                release(payload);
                 PulsarClientException failure = getTerminalException(state);
                 failure.setSequenceId(sequenceId);
                 completeCallbackAndReleaseSemaphore(msg.getUncompressedSize(), callback, failure);
@@ -945,7 +965,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                             lastSendFuture = callback.getFuture();
                             triggerSendIfFullOrScheduleFlush(isBatchFull);
                         } finally {
-                            payload.release();
+                            release(payload);
                         }
                     }
                     isLastSequenceIdPotentialDuplicated = false;
@@ -1314,6 +1334,16 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             lastSendFuture = callback.getFuture();
             return true;
         } finally {
+            release(payload);
+        }
+    }
+
+    /**
+     * Releases what the sender holds for the payload of a message, when it holds a buffer: the payload of
+     * a typed message that joins a batch is never anything but an array.
+     */
+    private static void release(ByteBuf payload) {
+        if (payload != null) {
             payload.release();
         }
     }

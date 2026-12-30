@@ -58,7 +58,7 @@ public abstract class AbstractBatchMessageContainer implements BatchMessageConta
 
     @Override
     public boolean haveEnoughSpace(MessageImpl<?> msg) {
-        int messageSize = msg.getDataBuffer().readableBytes();
+        int messageSize = msg.getPayloadSize();
         return (
             (maxBytesInBatch <= 0 && (messageSize + currentBatchSizeBytes) <= getMaxMessageSize())
             || (maxBytesInBatch > 0 && (messageSize + currentBatchSizeBytes) <= maxBytesInBatch)

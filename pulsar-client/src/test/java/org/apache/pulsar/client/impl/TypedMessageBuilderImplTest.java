@@ -22,8 +22,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -496,6 +499,50 @@ public class TypedMessageBuilderImplTest {
             second.getDataBuffer().release();
             second.recycle();
         }
+    }
+
+    /**
+     * The payload of a built message is the array its schema encoded, until something asks for the buffer:
+     * a message that joins a batch never needs that buffer.
+     */
+    @Test
+    public void testPayloadIsAnArrayUntilItsBufferIsAskedFor() {
+        TypedMessageBuilderImpl<byte[]> builder = new TypedMessageBuilderImpl<>(null, Schema.BYTES);
+        byte[] data = "test".getBytes();
+        builder.value(data);
+        MessageImpl<byte[]> message = (MessageImpl<byte[]>) builder.getMessage();
+
+        assertNull(message.dataBufferIfMade());
+        assertEquals(message.size(), data.length);
+        assertEquals(message.getValue(), data);
+        assertEquals(message.getData(), data);
+        assertThat((Object) message.dataBufferIfMade()).as("reading the value makes no buffer").isNull();
+
+        ByteBuf buffer = message.getDataBuffer();
+        try {
+            assertTrue(buffer.equals(Unpooled.wrappedBuffer(data)));
+            assertTrue(message.getDataBuffer() == buffer);
+            assertTrue(message.dataBufferIfMade() == buffer);
+            assertEquals(buffer.refCnt(), 1);
+            // The buffer wraps the array: what a caller changes there is what the broker receives.
+            data[0] = 'b';
+            assertEquals(buffer.getByte(0), 'b');
+        } finally {
+            buffer.release();
+        }
+    }
+
+    @Test
+    public void testMessageWithoutValueHasNoPayload() {
+        TypedMessageBuilderImpl<byte[]> builder = new TypedMessageBuilderImpl<>(null, Schema.BYTES);
+        builder.value(null);
+        MessageImpl<byte[]> message = (MessageImpl<byte[]>) builder.getMessage();
+
+        assertNull(message.dataBufferIfMade());
+        assertEquals(message.size(), 0);
+        assertNull(message.getData());
+        assertNull(message.getValue());
+        assertEquals(message.getDataBuffer().readableBytes(), 0);
     }
 
 }
