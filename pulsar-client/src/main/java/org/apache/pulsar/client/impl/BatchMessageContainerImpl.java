@@ -142,7 +142,7 @@ class BatchMessageContainerImpl extends AbstractBatchMessageContainer {
             previousCallback.addCallback(msg, callback);
         }
         previousCallback = callback;
-        currentBatchSizeBytes += msg.getDataBuffer().readableBytes();
+        currentBatchSizeBytes += msg.getPayloadSize();
         messages.add(msg);
         tryUpdateTimestamp();
 
@@ -186,13 +186,20 @@ class BatchMessageContainerImpl extends AbstractBatchMessageContainer {
 
         for (int i = 0, n = messages.size(); i < n; i++) {
             MessageImpl<?> msg = messages.get(i);
-            msg.getDataBuffer().markReaderIndex();
+            ByteBuf dataBuffer = msg.dataBufferIfMade();
+            if (dataBuffer != null) {
+                dataBuffer.markReaderIndex();
+            }
             try {
                 if (n == 1) {
-                    batchedMessageMetadataAndPayload.writeBytes(msg.getDataBuffer());
-                } else {
+                    msg.writePayloadTo(batchedMessageMetadataAndPayload);
+                } else if (dataBuffer != null) {
                     batchedMessageMetadataAndPayload = Commands.serializeSingleMessageInBatchWithPayload(
-                        msg.getMessageBuilder(), msg.getDataBuffer(), batchedMessageMetadataAndPayload);
+                            msg.getMessageBuilder(), dataBuffer, batchedMessageMetadataAndPayload);
+                } else {
+                    // The payload of a typed message is an array until something asks for its buffer.
+                    batchedMessageMetadataAndPayload = Commands.serializeSingleMessageInBatchWithPayload(
+                            msg.getMessageBuilder(), msg.getPayloadArray(), batchedMessageMetadataAndPayload);
                 }
             } catch (Throwable th) {
                 // serializing batch message can corrupt the index of message and batch-message. Reset the index so,
@@ -201,7 +208,9 @@ class BatchMessageContainerImpl extends AbstractBatchMessageContainer {
                 batchedMessageMetadataAndPayload.readerIndex(batchReadIndex);
                 throw new RuntimeException(th);
             } finally {
-                msg.getDataBuffer().resetReaderIndex();
+                if (dataBuffer != null) {
+                    dataBuffer.resetReaderIndex();
+                }
             }
         }
 

@@ -39,6 +39,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.buffer.WrappedByteBuf;
 import io.netty.util.ReferenceCountUtil;
@@ -190,6 +191,68 @@ public class BatchMessageContainerImplTest {
 
         addMessagesAndCreateOpSendMsg(batchMessageContainer, 10);
         assertEquals(batchMessageContainer.getMaxMessagesNum(), 200);
+    }
+
+    /**
+     * A batch of typed messages, whose payload is an array, is the batch of the same messages with a buffer
+     * for their payload; making it asks no typed message for its buffer.
+     */
+    @Test
+    public void testBatchOfTypedMessagesIsTheBatchOfMessagesWithAPayloadBuffer() throws Exception {
+        ProducerImpl<?> producer = createTestProducer(CompressionType.NONE);
+        byte[][] payloads = {new byte[0], new byte[] {1}, new byte[] {1, 2, 3}, new byte[700]};
+
+        assertEquals(batchPayloadOf(producer, payloads, true), batchPayloadOf(producer, payloads, false));
+        // A message on its own in a batch is written without the meta-data of a message of a batch.
+        for (byte[] payload : payloads) {
+            assertEquals(batchPayloadOf(producer, new byte[][] {payload}, true),
+                    batchPayloadOf(producer, new byte[][] {payload}, false));
+        }
+    }
+
+    private byte[] batchPayloadOf(ProducerImpl<?> producer, byte[][] payloads, boolean typed) throws Exception {
+        BatchMessageContainerImpl batchMessageContainer = new BatchMessageContainerImpl(producer);
+        List<MessageImpl<?>> messages = new ArrayList<>();
+        try {
+            for (int i = 0; i < payloads.length; i++) {
+                MessageImpl<?> message =
+                        typed ? typedMessage(producer, payloads[i], i) : bufferedMessage(payloads[i], i);
+                messages.add(message);
+                batchMessageContainer.add(message, null);
+            }
+            assertEquals(batchMessageContainer.getNumMessagesInBatch(), payloads.length);
+            byte[] batchPayload =
+                    ByteBufUtil.getBytes(batchMessageContainer.getCompressedBatchMetadataAndPayload());
+            for (MessageImpl<?> message : messages) {
+                assertEquals(message.dataBufferIfMade() != null, !typed, "the message has a buffer for its payload");
+            }
+            return batchPayload;
+        } finally {
+            batchMessageContainer.discard(null);
+            messages.forEach(ReferenceCountUtil::safeRelease);
+        }
+    }
+
+    /** A message of a typed builder: the second one has a key and a property, for the meta-data of a batch. */
+    private MessageImpl<?> typedMessage(ProducerImpl<?> producer, byte[] payload, int sequenceId) {
+        TypedMessageBuilderImpl<byte[]> builder = new TypedMessageBuilderImpl<>(producer, Schema.BYTES);
+        builder.value(payload);
+        if (sequenceId == 1) {
+            builder.key("key-1");
+            builder.property("name", "value");
+        }
+        builder.getMetadataBuilder().setSequenceId(sequenceId);
+        return (MessageImpl<?>) builder.getMessage();
+    }
+
+    private MessageImpl<?> bufferedMessage(byte[] payload, int sequenceId) {
+        MessageMetadata messageMetadata = new MessageMetadata();
+        messageMetadata.setSequenceId(sequenceId);
+        if (sequenceId == 1) {
+            messageMetadata.setPartitionKey("key-1");
+            messageMetadata.addProperty().setKey("name").setValue("value");
+        }
+        return MessageImpl.create(messageMetadata, ByteBuffer.wrap(payload), Schema.BYTES, null);
     }
 
     @Test

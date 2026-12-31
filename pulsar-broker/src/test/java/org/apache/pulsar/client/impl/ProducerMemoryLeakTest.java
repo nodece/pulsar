@@ -746,7 +746,9 @@ public class ProducerMemoryLeakTest extends SharedPulsarBaseTest {
         @Override
         public Message<T> getMessage() {
             MessageImpl<T> msg = (MessageImpl<T>) super.getMessage();
-            payload = msg.getPayload();
+            // The payload of a typed message is an array until something asks for its buffer. This message
+            // has to have the buffer: it is retained here and its references are checked by the tests.
+            payload = msg.getDataBuffer();
             // Retain the msg to avoid it be reused by other task.
             payload.retain();
             return msg;
