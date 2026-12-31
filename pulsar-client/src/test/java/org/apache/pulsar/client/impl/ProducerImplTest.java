@@ -98,6 +98,7 @@ import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.impl.metrics.LatencyHistogram;
 import org.apache.pulsar.client.impl.schema.AutoProduceBytesSchema;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.protocol.ByteBufPair;
@@ -670,6 +671,43 @@ public class ProducerImplTest {
         // Each send sees its own message's accounting released, and the next message's still held.
         assertThat(memoryAtCompletion).containsExactly(10L, 0L);
         assertThat(permitsAtCompletion).containsExactly(9, 10);
+    }
+
+    @Test
+    public void testPayloadBufferIsReleasedEvenWhenTheFutureCallbackRecyclesTheMessage() {
+        MemoryLimitController memory = new MemoryLimitController(0);
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(memory);
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setProducerName("payload-release-test");
+        conf.setMaxPendingMessages(10);
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(HandlerState.State.Ready);
+        ByteBuf payload = PulsarByteBufAllocator.DEFAULT.heapBuffer(1);
+        payload.writeByte(1);
+        payload.retain();
+        MessageMetadata messageMetadata = new MessageMetadata();
+        messageMetadata.setUncompressedSize(1);
+        MessageImpl<byte[]> message = MessageImpl.create("persistent://public/default/payload-release-test", null,
+                messageMetadata, payload, Optional.empty(), null, Schema.BYTES, 0, true, 0);
+        try {
+            CompletableFuture<MessageId> send = producer.internalSendAsync(message);
+            // A pooled message releases itself in a dependent callback of the send future, which runs before
+            // the producer's finally block.
+            send.whenComplete((id, e) -> message.release());
+            producer.flushAsync();
+            ProducerImpl.OpSendMsg op = producer.pendingMessages.peek();
+            assertThat(op).isNotNull();
+            producer.ackReceived(null, op.sequenceId, op.highestSequenceId, 1L, 0L);
+            assertThat(send).isCompleted();
+            assertThat(payload.refCnt()).isEqualTo(1);
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+            if (payload.refCnt() > 0) {
+                payload.release();
+            }
+        }
     }
 
     /**

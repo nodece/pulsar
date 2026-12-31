@@ -498,6 +498,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             long latencyNanos = System.nanoTime() - createdAt;
             pendingMessagesUpDownCounter.decrement();
             pendingBytesUpDownCounter.subtract(msgSize);
+            // Capture the buffer before completing the future: a dependent callback may release and recycle a
+            // pooled message, which clears its payload.
+            ByteBuf payload = msg.dataBufferIfMade();
             try {
                 if (e != null) {
                     latencyHistogram.recordFailure(latencyNanos);
@@ -514,7 +517,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             } finally {
                 // The buffer of the payload, when the message has one: the payload of a typed message that
                 // joined a batch was copied from its array, and no buffer was made for it.
-                ReferenceCountUtil.safeRelease(msg.dataBufferIfMade());
+                ReferenceCountUtil.safeRelease(payload);
             }
         }
 
