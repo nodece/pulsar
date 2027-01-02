@@ -2427,8 +2427,37 @@ public class Commands {
         return batchBuffer.writeBytes(payload);
     }
 
+    /**
+     * Serializes the meta-data size, the meta-data and the payload for single message in batch, as the
+     * method above does, with the payload as an array.
+     */
+    public static ByteBuf serializeSingleMessageInBatchWithPayload(
+            SingleMessageMetadata singleMessageMetadata,
+            byte[] payload, ByteBuf batchBuffer) {
+        singleMessageMetadata.setPayloadSize(payload.length);
+
+        // serialize meta-data size, meta-data and payload for single message in batch
+        batchBuffer.writeInt(singleMessageMetadata.getSerializedSize());
+        singleMessageMetadata.writeTo(batchBuffer);
+        return batchBuffer.writeBytes(payload);
+    }
+
     public static ByteBuf serializeSingleMessageInBatchWithPayload(MessageMetadata msg,
             ByteBuf payload, ByteBuf batchBuffer) {
+        return serializeSingleMessageInBatchWithPayload(singleMessageMetadataOf(msg), payload, batchBuffer);
+    }
+
+    /**
+     * Serializes the meta-data size, the meta-data and the payload of one message of a batch, as the
+     * method above does, with the payload as an array.
+     */
+    public static ByteBuf serializeSingleMessageInBatchWithPayload(MessageMetadata msg,
+            byte[] payload, ByteBuf batchBuffer) {
+        return serializeSingleMessageInBatchWithPayload(singleMessageMetadataOf(msg), payload, batchBuffer);
+    }
+
+    /** Builds the meta-data of one message of a batch. Its buffer is reused by the next call. */
+    private static SingleMessageMetadata singleMessageMetadataOf(MessageMetadata msg) {
         // build single message meta-data
         SingleMessageMetadata smm = LOCAL_SINGLE_MESSAGE_METADATA.get();
         smm.clear();
@@ -2462,7 +2491,7 @@ public class Commands {
             smm.setNullPartitionKey(msg.isNullPartitionKey());
         }
 
-        return serializeSingleMessageInBatchWithPayload(smm, payload, batchBuffer);
+        return smm;
     }
 
     public static ByteBuf deSerializeSingleMessageInBatch(ByteBuf uncompressedPayload,

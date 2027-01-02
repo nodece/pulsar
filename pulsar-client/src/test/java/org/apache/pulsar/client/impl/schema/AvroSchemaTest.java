@@ -61,6 +61,7 @@ import org.apache.pulsar.client.impl.schema.SchemaTestUtils.Foo;
 import org.apache.pulsar.client.impl.schema.reader.JacksonJsonReader;
 import org.apache.pulsar.client.impl.schema.writer.AvroWriter;
 import org.apache.pulsar.client.impl.schema.writer.JacksonJsonWriter;
+import org.apache.pulsar.client.schema.AvroTrustedClasses;
 import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.joda.time.DateTime;
@@ -390,6 +391,8 @@ public class AvroSchemaTest {
 
     @Test
     public void discardBufferIfBadAvroData() {
+        // Avro reflects over a class that was declared, as AvroSchema.of declares the class of a schema.
+        AvroTrustedClasses.trust(NasaMission.class);
         AvroWriter<NasaMission> avroWriter = new AvroWriter<>(
                 ReflectData.AllowNull.get().getSchema(NasaMission.class));
 
@@ -401,8 +404,16 @@ public class AvroSchemaTest {
         // Because data does not conform to schema expect a crash
         Assert.assertThrows(SchemaSerializationException.class, () -> avroWriter.write(badNasaMissionData));
 
-        // Assert that the buffer position is reset to zero
-        Assert.assertEquals(avroWriter.getEncoder().bytesBuffered(), 0);
+        // What the failed encoding left behind is not in front of the message that follows
+        NasaMission nasaMission = NasaMission.newBuilder()
+                .setId(2)
+                .setName("Apollo")
+                .setCreateYear(LocalDate.of(1969, 7, 20))
+                .setCreateTime(LocalTime.of(13, 32))
+                .setCreateTimestamp(Instant.parse("1969-07-20T13:32:00Z"))
+                .build();
+        Assert.assertEquals(avroWriter.write(nasaMission),
+                new AvroWriter<>(ReflectData.AllowNull.get().getSchema(NasaMission.class)).write(nasaMission));
     }
 
     @Test

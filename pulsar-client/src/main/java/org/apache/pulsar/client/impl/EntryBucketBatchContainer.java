@@ -75,7 +75,7 @@ class EntryBucketBatchContainer extends AbstractBatchMessageContainer {
         // container is cleared and there is nothing to count.
         if (!batchMessageContainer.isEmpty()) {
             numMessagesInBatch++;
-            currentBatchSizeBytes += msg.getDataBuffer().readableBytes();
+            currentBatchSizeBytes += msg.getPayloadSize();
         } else {
             // A failed first add clears the child. Keeping it would make later flushes build an empty batch.
             batches.remove(bucket);
